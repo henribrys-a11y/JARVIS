@@ -171,6 +171,15 @@
     try {
       const s = await api('/api/status');
       state.status = s;
+      // JARVIS was upgraded while this page was open: offer a reload (once).
+      if (s.build) {
+        if (!state.build) state.build = s.build;
+        else if (s.build !== state.build && !state.reloadOffered) {
+          state.reloadOffered = true;
+          const d = addMsg('sys offer', '', 'I have been improved since this page opened, sir. <button class="mini">Reload the HUD</button>');
+          $('button', d).onclick = () => { if (state.busy) return toast('Still working on the last request', true); location.reload(); };
+        }
+      }
       const pill = (id, on, label) => { const el = $(id); el.className = 'pill ' + (on ? 'on' : 'off'); $('b', el).textContent = label; };
       pill('#pill-vault', s.vaultOk, s.vaultOk ? s.vaultName.slice(0, 18) : 'missing');
       pill('#pill-claude', s.claude.available, s.claude.available ? 'ready' : 'absent');
@@ -566,7 +575,7 @@
 
   // ------------------------------------------------------------ team build: every AI builds together
   const ROLE_ICON = { Architect: '✎', Builder: '⚒', Reviewer: '⌕', Lead: '✓' };
-  async function runTeam(message, { label = '', show = '', reason = '' } = {}) {
+  async function runTeam(message, { label = '', show = '', reason = '', project = '' } = {}) {
     stopSpeaking(); pauseWake();
     state.busy = true;
     $('#send').hidden = true; $('#stop').hidden = false;
@@ -579,7 +588,7 @@
     const ctrl = new AbortController();
     state.abort = ctrl;
     try {
-      const res = await fetch('/api/team', { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' }, body: JSON.stringify({ message }) });
+      const res = await fetch('/api/team', { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' }, body: JSON.stringify({ message, project: project || undefined }) });
       if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
       const reader = res.body.getReader(), dec = new TextDecoder();
       let buf = '';
@@ -654,8 +663,15 @@
       ${proj.web ? '<button class="mini" data-act="single" title="One .html file anyone can open">⤓ Single file</button>' : ''}
       <button class="mini" data-act="zip" title="Clean .zip without dependencies or secrets">⤓ Package for sharing</button>
       <button class="mini" data-act="finder">Show in Finder</button>
-      <button class="mini" data-act="publish" title="Public GitHub repository${proj.web ? ' plus a web link (GitHub Pages)' : ''}">🌐 Publish link</button>`);
+      <button class="mini" data-act="publish" title="Public GitHub repository${proj.web ? ' plus a web link (GitHub Pages)' : ''}">🌐 Publish link</button>
+      <button class="mini" data-act="polish" title="The whole team reviews and improves it">⚒ Polish with the team</button>`);
     $$('button', d).forEach((b) => b.onclick = () => {
+      if (b.dataset.act === 'polish') {
+        if (state.busy) return toast('Still working on the last request', true);
+        const what = prompt(`What should the team improve in “${proj.name}”?`, 'Review it end to end and polish it: fix bugs, tighten the design, improve accessibility and mobile use.');
+        if (what === null) return;
+        return runTeam(`Improve ${proj.name}: ${what}`, { project: proj.name, label: 'POLISH' });
+      }
       if (b.dataset.act === 'finder') return post('/api/reveal', { name: proj.name }).catch((e) => toast(e.message, true));
       if (b.dataset.act === 'publish') return publishProj(proj, b);
       shareProj(proj, b.dataset.act === 'single');
@@ -1438,6 +1454,8 @@
   // ------------------------------------------------------------ live server events
   function connectEvents() {
     const es = new EventSource('/api/events');
+    // Reconnected after a server restart: refresh status (and notice an upgrade).
+    es.addEventListener('open', () => { if (state.sseOpened) { loadStatus(); loadAgenda(); } state.sseOpened = true; });
     es.addEventListener('agenda', (e) => { try { renderAgenda(JSON.parse(e.data)); } catch (_) {} });
     es.addEventListener('config', () => { loadStatus().then(renderVoicePicker); toast('Settings refreshed, sir.'); });
     es.addEventListener('notice', (e) => { try { sys(JSON.parse(e.data).message); } catch (_) {} });

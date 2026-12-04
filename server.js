@@ -847,6 +847,14 @@ async function correctDocument({ id, notes }) {
 const SHARE_DIR_NAME = '_shared';
 const ZIP_EXCLUDE = ['*/node_modules/*', '*/.git/*', '*/.venv/*', '*/venv/*', '*/__pycache__/*', '*.pyc', '*/.DS_Store', '*/.env', '*/.env.*', '*/.next/*', '*/.cache/*', '*/target/debug/*'];
 
+// An existing workshop project named in a request ("improve the tip calculator"), if any.
+function mentionedProject(text) {
+  const t = ' ' + String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ') + ' ';
+  let names = [];
+  try { names = fs.readdirSync(CFG.codeWorkspace, { withFileTypes: true }).filter((d) => d.isDirectory() && !/^[._]/.test(d.name)).map((d) => d.name); } catch (_) {}
+  return names.sort((a, b) => b.length - a.length).find((n) => t.includes(' ' + n.toLowerCase().replace(/[^a-z0-9]+/g, ' ') + ' ')) || null;
+}
+
 function projectDir(name) {
   if (typeof name !== 'string' || !name || name.startsWith('.') || name.startsWith('_') || name.includes('/') || name.includes('\\')) throw httpError(400, 'bad project name');
   const dir = path.join(CFG.codeWorkspace, name);
@@ -1200,6 +1208,10 @@ function codexHandler(send) {
   };
 }
 
+// Engine processes working right now (chats here; swarm, team, routines and the doctor in runAgent).
+const activeChats = new Set();
+const busyCount = () => activeChats.size + runAgent.children.size;
+
 async function handleChat(req, res, body) {
   const provider = PROVIDERS.includes(body.provider) ? body.provider : 'claude';
   const message = String(body.message || '').trim();
@@ -1244,6 +1256,7 @@ async function handleChat(req, res, body) {
 
   log(`${provider.toUpperCase()}${ws === 'code' ? ' [code]' : ''} ▸ ${message.slice(0, 80)}${sessionId ? `  (resume ${sessionId.slice(0, 8)})` : ''}`);
   const child = spawn(bin, args, { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+  activeChats.add(child); child.on('close', () => activeChats.delete(child));
   let stderr = '';
   let gotResult = false;
   let finished = false;
@@ -1518,7 +1531,7 @@ function heuristicRoute(message, avail) {
   if (/^\//.test(message)) return { mode: 'single', engine: pick('claude'), workspace: 'vault', reason: 'vault command' };
   const named = m.match(/\b(?:ask|use|with|via)\s+(claude|codex|gemini|grok)\b/);
   if (named && avail.includes(named[1])) return { mode: 'single', engine: named[1], workspace: CODE_RE.test(m) ? 'code' : 'vault', reason: `you asked for ${named[1]}` };
-  if (/\b(team|together|all (the )?(agents|ais|models) (to )?(build|make|code|work))/.test(m) && CODE_RE.test(m)) return { mode: 'team', engine: pick('claude'), workspace: 'code', reason: 'you asked for the whole team' };
+  if (/\b(team|together|all (the )?(agents|ais|models) (to )?(build|make|code|work))/.test(m) && (CODE_RE.test(m) || mentionedProject(m))) return { mode: 'team', engine: pick('claude'), workspace: 'code', reason: 'you asked for the whole team' };
   if (/\b(every|each)\s+(day|morning|evening|night|weekday|weekend|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b/.test(m) && /\b(at|around|by)\s+\d|\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\b(morning|evening)\b/.test(m) && !CODE_RE.test(m)) return { mode: 'routine', engine: pick('claude'), workspace: 'vault', reason: 'a recurring task, so a routine' };
   if (/\b(swarm|all (the )?(models|ais)|second opinion|every model)\b/.test(m)) return { mode: 'swarm', engine: pick('claude'), workspace: 'vault', reason: 'you asked for every model' };
   return null;
@@ -1640,6 +1653,10 @@ async function handleTeam(req, res, body) {
   let reviewers = avail.filter((e) => e !== lead && e !== builder);
   if (!reviewers.length) reviewers = [avail.find((e) => e !== builder) || lead];
   fs.mkdirSync(CFG.codeWorkspace, { recursive: true });
+  // Improving an existing project, or building a new one?
+  let existing = null;
+  if (body.project) { try { projectDir(body.project); existing = body.project; } catch (_) {} }
+  if (!existing) existing = mentionedProject(request);
 
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
   const send = (event, data) => { if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
@@ -1656,7 +1673,7 @@ async function handleTeam(req, res, body) {
     { id: 'fix', role: 'Lead', agent: lead },
   ];
   send('team', { stages });
-  log(`TEAM ▸ ${request.slice(0, 80)}  (plan ${lead}, build ${builder}, review ${reviewers.join('+')})`);
+  log(`TEAM ▸ ${existing ? `[improve ${existing}] ` : ''}${request.slice(0, 80)}  (plan ${lead}, build ${builder}, review ${reviewers.join('+')})`);
 
   const stage = (st, args) => {
     send('stage', { id: st.id, state: 'working' });
@@ -1669,7 +1686,13 @@ async function handleTeam(req, res, body) {
   const q = (t, n) => '<<<\n' + String(t || '').slice(0, n) + '\n>>>';
 
   // 1. Plan
-  const plan = await stage(stages[0], buildArgsFor(lead, [
+  const plan = await stage(stages[0], buildArgsFor(lead, existing ? [
+    `TEAM IMPROVEMENT. ${CFG.userName} asked: "${request}"`,
+    `It concerns the EXISTING project ${existing}/ in the current directory. You are the ARCHITECT of a team: ${builder} builds, ${reviewers.join(' and ')} review${reviewers.length === 1 ? 's' : ''}, then you fix and finish.`,
+    `Read the project first. Then add a section "## Next round (${today()})" at the end of ${existing}/PLAN.md (create PLAN.md if it is missing) listing the concrete changes to make, with an acceptance checklist and how to test them.`,
+    'Keep everything that already works. Do NOT write the app code yourself.',
+    `End your reply with one line exactly like: PROJECT: ${existing}`,
+  ].join('\n') : [
     `TEAM BUILD. ${CFG.userName} asked: "${request}"`,
     `You are the ARCHITECT of a team: ${builder} builds, ${reviewers.join(' and ')} review${reviewers.length === 1 ? 's' : ''}, then you fix and finish.`,
     'Create the project folder (kebab-case) in the current directory and write PLAN.md inside it: goal, features, file layout, technology (follow the shareable rules), an acceptance checklist, and how to test it.',
@@ -1677,7 +1700,7 @@ async function handleTeam(req, res, body) {
     'End your reply with one line exactly like: PROJECT: <folder-name>',
   ].join('\n')));
   if (aborted) return;
-  let project = (plan.text.match(/PROJECT:\s*`?([\w.-]+)`?/) || [])[1];
+  let project = existing || (plan.text.match(/PROJECT:\s*`?([\w.-]+)`?/) || [])[1];
   if (!project || !fs.existsSync(path.join(CFG.codeWorkspace, project))) {
     const recent = (await listProjects()).find((p) => p.modified >= started - 5000);
     project = recent && recent.name;
@@ -1688,6 +1711,7 @@ async function handleTeam(req, res, body) {
   // 2. Build
   const build = await stage(stages[1], buildArgsFor(builder, [
     `TEAM BUILD. You are the BUILDER. The architect wrote ${project}/PLAN.md for this request: "${request}"`,
+    ...(existing ? [`This is an existing project: implement only the latest "Next round" section of PLAN.md and keep everything else working.`] : []),
     `Implement the plan completely inside ${project}/. Follow every item of the acceptance checklist, run or test it, fix what fails, and write README.md.`,
     'Reply with what you built and anything you could not do or changed from the plan.',
   ].join('\n')));
@@ -2127,6 +2151,14 @@ function readBody(req) {
   });
 }
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json' };
+// Changes whenever a HUD file changes, so an open HUD knows to offer a reload.
+function hudBuild() {
+  let h = 0;
+  for (const f of ['index.html', 'app.js', 'style.css', 'ink.css', 'gentleman.css']) {
+    try { h = (h * 31 + Math.round(fs.statSync(path.join(PUBLIC, f)).mtimeMs)) % 2147483647; } catch (_) {}
+  }
+  return h.toString(36);
+}
 const CSP = [
   "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   'font-src https://fonts.gstatic.com', "img-src 'self' data: blob:", "connect-src 'self'", "media-src 'self' blob:",
@@ -2182,6 +2214,7 @@ const server = http.createServer(async (req, res) => {
         today: today(),
         previewPort: PREVIEW_PORT,
         resting: PROVIDERS.filter((x) => ledger.resting(x)),
+        build: hudBuild(),
         autoFallback: CFG.autoFallback,
         features: { spotify: HAS_SPOTIFY, snapshots: CFG.vaultSnapshots, autoBriefing: CFG.autoBriefing, alertMinutes: CFG.alertMinutes },
         tts: {
@@ -2208,6 +2241,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/health') return sendJson(res, 200, await vaultHealth());
     if (req.method === 'GET' && p === '/api/prompts') return sendJson(res, 200, await protocolPrompts());
     if (req.method === 'GET' && p === '/api/briefing') return sendJson(res, 200, { due: briefingDue() });
+    if (req.method === 'GET' && p === '/api/busy') return sendJson(res, 200, { busy: busyCount() });
     if (req.method === 'GET' && p === '/api/memory') return sendJson(res, 200, { file: CFG.memoryFile, items: memory.items() });
     if (req.method === 'GET' && p === '/api/ledger') return sendJson(res, 200, ledger.view());
     if (req.method === 'GET' && p === '/api/routines') return sendJson(res, 200, routines.list());

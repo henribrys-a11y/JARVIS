@@ -2,7 +2,7 @@
 # Manage the JARVIS background service (macOS launchd agent).
 #   jarvis install    start JARVIS now and at every login (restarts it if it crashes)
 #   jarvis uninstall  remove the login service
-#   jarvis start | stop | restart | status | logs | open
+#   jarvis start | stop | restart [now] | status | logs | open   (restart waits for running jobs)
 #   jarvis doctor     ask every AI engine to answer, and show who is signed in
 #   jarvis update     update the four AI command-line tools, then restart JARVIS
 set -u
@@ -47,7 +47,17 @@ EOF
     rm -f "$PLIST"; echo "Login service removed." ;;
   start)   loaded && launchctl kickstart "$DOMAIN/$LABEL" || echo "Not installed. Run: $0 install" ;;
   stop)    loaded && launchctl kill SIGTERM "$DOMAIN/$LABEL" && echo "Stopped (starts again at next login, or: $0 start)." ;;
-  restart) loaded && launchctl kickstart -k "$DOMAIN/$LABEL" && echo "Restarted." || echo "Not installed. Run: $0 install" ;;
+  restart)
+    # Wait (up to 30 minutes) for running AI jobs to finish, unless "restart now".
+    if [ "${2:-}" != "now" ]; then
+      for i in {1..360}; do
+        b=$(curl -s -m 3 "http://localhost:$PORT/api/busy" | /usr/bin/python3 -c 'import json,sys;print(json.load(sys.stdin)["busy"])' 2>/dev/null || echo 0)
+        [ "$b" = "0" ] && break
+        [ $i = 1 ] && echo "Waiting for $b running job(s) to finish (use '$0 restart now' to skip)…"
+        sleep 5
+      done
+    fi
+    loaded && launchctl kickstart -k "$DOMAIN/$LABEL" && echo "Restarted." || echo "Not installed. Run: $0 install" ;;
   status)
     if loaded; then launchctl print "$DOMAIN/$LABEL" | grep -E "state =|pid =" | sed 's/^[[:space:]]*//'; else echo "Login service not installed."; fi
     lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1 && echo "Listening on http://localhost:$PORT" || echo "Not listening on port $PORT" ;;
