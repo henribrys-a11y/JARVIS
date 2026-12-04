@@ -11,7 +11,7 @@ Manage the service with `~/JARVIS/bin/jarvis`:
 | Command | What it does |
 |---|---|
 | `bin/jarvis install` | Start now and at every login |
-| `bin/jarvis restart` | Restart (needed after editing `server.js`, not after `config.json`) |
+| `bin/jarvis restart` | Restart (needed after editing `server.js`, not after `config.json`); waits for running jobs, `restart now` does not |
 | `bin/jarvis stop` / `start` | Stop or start it |
 | `bin/jarvis status` / `logs` | Check it's running / follow `logs/jarvis.log` |
 | `bin/jarvis uninstall` | Remove the login service |
@@ -59,6 +59,9 @@ Both tools run **inside your vault folder**, so they read and follow `CLAUDE.md`
 - **Vault health**: inbox count, unlinked notes, due/overdue tasks and your daily-note streak. Click a gauge for details.
 - **Undo**: JARVIS snapshots the vault before and after every AI run. **↺ UNDO** (in the console header, or under a reply) puts back exactly the files that run changed. Files you edited again since are left alone. The history lives in `~/JARVIS/.vault-history`, not in your vault.
 - **Email and Drive**: Claude can search and read your Gmail and write *drafts* (never send, reply, forward or delete: you send from Gmail yourself), and read Google Drive. The morning briefing includes important unread email. During the hourly calendar check JARVIS also picks out unread emails that need you (people, deadlines, money; not newsletters) and lists them under **Correspondence** in the left panel, with an alert for new ones. Click one to have it summarised with a suggested reply. Turn the watch off with `"mailWatch": false`.
+- **Focus Session**: the **Focus Session** service, or typing "focus 45 on the essay", starts a timer on the watch face (and in the browser tab). Spoken alerts wait until it ends, except events about to start. At the end you hear a chime and it is logged under `## Focus` in today's daily note. "stop focus" ends it early (still logged).
+- **⚒ Polish with the team**: on any workshop card, or say "have the team improve tip-calculator…". The Architect adds a *Next round* section to the project's `PLAN.md`, Codex builds it, Gemini and Grok review, Claude fixes. Existing features are kept.
+- **Upgrades**: when JARVIS's files change, an open HUD offers **Reload the HUD**. `bin/jarvis restart` waits for running jobs to finish (`restart now` skips the wait).
 - **Memory**: JARVIS keeps lasting facts and preferences in `_AI/JARVIS Memory.md` in your vault, and every engine sees them. Say "remember that I prefer morning meetings", or type a fact under **The Butler's Book → Memory**; click × to forget one. You can edit the note yourself. It never stores passwords or codes.
 - **Routines**: say or type something like "every weekday at 8:30 give me the market news" and JARVIS adds a routine (to `routines` in `config.json`). At that time it runs the prompt on the right engine, files the answer in `Resources/Routines/`, sends a notification and announces it. **Butler's Book → Routines** lists them, with **Run**, pause (Ⅱ) and remove (×). A routine missed while the Mac slept still runs within 90 minutes.
 - **Roll Call and Ledger**: **Roll Call** asks every engine for a one-word reply and shows who is signed in (and how fast). **Ledger** counts runs per engine today and this week, average time, failures and a 7-day chart. If an engine fails twice in a row, AUTO rests it for 20 minutes (its pill shows *resting*).

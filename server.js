@@ -326,6 +326,30 @@ async function quickCapture({ text, tag }) {
   return { ok: true, path: `${CFG.inboxFolder}/${name}.md` };
 }
 
+// A finished focus session, logged under "## Focus" in today's daily note.
+async function logFocus({ minutes, topic, start, completed }) {
+  minutes = Math.max(1, Math.min(600, Math.round(Number(minutes) || 0)));
+  topic = String(topic || '').replace(/\s+/g, ' ').trim().slice(0, 200) || 'focus';
+  const hm = (t) => new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const startMs = Number(start) || Date.now() - minutes * 60000;
+  const line = `- 🎯 ${hm(startMs)}–${hm(Date.now())} · ${minutes} min · ${topic}${completed ? '' : ' (stopped early)'}`;
+  const rel = `${CFG.dailyFolder}/${today()}.md`;
+  const abs = safeRel(rel);
+  let text;
+  try { text = await fsp.readFile(abs, 'utf8'); } catch (_) {
+    const d = new Date();
+    text = `# ${today()}\n\nDaily note for ${d.toLocaleDateString('en-GB', { weekday: 'long' })} ${today()}.\n\nLinks: [[To-do]]\n\n## Today\n\n## Notes\n\n## Captured\n`;
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+  }
+  if (/^## Focus\s*$/m.test(text)) {
+    // Add after the last line of the existing Focus section.
+    text = text.replace(/(^## Focus\s*\n(?:(?!^## ).*\n?)*)/m, (sec) => sec.replace(/\n*$/, '\n') + line + '\n' + (/\n\n$/.test(sec) ? '\n' : ''));
+  } else text = text.replace(/\n*$/, '\n') + `\n## Focus\n${line}\n`;
+  await fsp.writeFile(abs, text);
+  noteCache.at = 0;
+  return { ok: true, path: rel, line };
+}
+
 // The HUD's "Keep" button: the visible conversation, filed as a note in the inbox.
 async function saveTranscript({ markdown }) {
   markdown = String(markdown || '').trim();
@@ -2297,6 +2321,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/tasks/add') return sendJson(res, 200, await addTask(body));
       if (p === '/api/capture') return sendJson(res, 200, await quickCapture(body));
       if (p === '/api/transcript') return sendJson(res, 200, await saveTranscript(body));
+      if (p === '/api/focus/log') return sendJson(res, 200, await logFocus(body));
       if (p === '/api/tts') return handleTts(res, body);
     }
     sendJson(res, 404, { error: 'unknown endpoint' });

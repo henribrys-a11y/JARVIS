@@ -342,6 +342,13 @@
   async function runSpecial(kind, label) {
     if (kind === 'review') { $('#doc-input').click(); return; }
     if (kind === 'workshop') return showWorkshop();
+    if (kind === 'focus') {
+      if (state.focus) return endFocus(false);
+      const a = prompt('Focus on what, and for how many minutes?  (e.g. “45 essay introduction”)', '25 ');
+      if (a === null) return;
+      const m = a.match(/\d+/);
+      return startFocus(m ? Number(m[0]) : 25, a.replace(/\d+\s*(min(ute)?s?)?/i, '').trim());
+    }
     let prompts;
     try { prompts = await api('/api/prompts'); } catch (e) { return toast(e.message, true); }
     if (kind === 'briefing') {
@@ -354,6 +361,62 @@
     }
     if (kind === 'music') return run(prompts.music, { provider: 'claude', fresh: true, label: label || 'FOCUS MUSIC', show: 'Play some focus music.' });
   }
+
+  // ------------------------------------------------------------ focus sessions
+  // The watch counts down, spoken alerts wait, and the session is logged in today's daily note.
+  state.focus = store.get('focus', null);
+  let focusTimer = null;
+  function chime() {
+    try {
+      const c = audio(); if (!c) return;
+      [0, 0.35, 0.7].forEach((t, i) => {
+        const o = c.createOscillator(), g = c.createGain();
+        o.frequency.value = [880, 660, 990][i]; o.type = 'sine';
+        g.gain.setValueAtTime(0.0001, c.currentTime + t); g.gain.exponentialRampToValueAtTime(0.25, c.currentTime + t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + t + 0.6);
+        o.connect(g).connect(c.destination); o.start(c.currentTime + t); o.stop(c.currentTime + t + 0.65);
+      });
+    } catch (_) {}
+  }
+  function focusTick() {
+    const f = state.focus;
+    const btn = $('#proto-focus span:last-child');
+    if (!f) { clearInterval(focusTimer); focusTimer = null; if (btn) btn.textContent = 'Focus Session'; return; }
+    const left = f.end - Date.now();
+    if (left <= 0) return endFocus(true);
+    const mm = Math.floor(left / 60000), ss = Math.floor((left % 60000) / 1000);
+    const label = `Focus · ${mm}:${String(ss).padStart(2, '0')}${f.topic ? ' · ' + f.topic : ''}`;
+    if (!state.busy && !$('#core').classList.contains('speaking') && !$('#core').classList.contains('listening')) $('#core-label').textContent = label;
+    if (btn) btn.textContent = `End Focus (${mm}m)`;
+    document.title = `${mm}:${String(ss).padStart(2, '0')} · J.A.R.V.I.S.`;
+  }
+  function startFocus(minutes, topic) {
+    minutes = Math.max(1, Math.min(240, Math.round(minutes || 25)));
+    state.focus = { start: Date.now(), end: Date.now() + minutes * 60000, minutes, topic: topic || '' };
+    store.set('focus', state.focus);
+    sys(`Focus session: ${minutes} minutes${topic ? ` on ${topic}` : ''}. I shall keep quiet and tell you when time is up. Say “stop focus” to end early.`);
+    speak(`Very good, sir. ${minutes} minutes${topic ? ` on ${topic}` : ''}. I shan't disturb you.`);
+    clearInterval(focusTimer); focusTimer = setInterval(focusTick, 1000); focusTick();
+  }
+  async function endFocus(completed) {
+    const f = state.focus; if (!f) return;
+    state.focus = null; store.set('focus', null);
+    clearInterval(focusTimer); focusTimer = null;
+    document.title = 'J.A.R.V.I.S.';
+    $('#proto-focus span:last-child').textContent = 'Focus Session';
+    if (!state.busy) setCore('idle');
+    const mins = completed ? f.minutes : Math.round((Date.now() - f.start) / 60000);
+    if (completed) chime();
+    if (mins < 1) return sys('Focus session cancelled.');
+    try {
+      const r = await post('/api/focus/log', { minutes: mins, topic: f.topic, start: f.start, completed });
+      sys(`${completed ? 'Time is up.' : 'Focus ended.'} Logged in today's note: ${r.line.replace(/^- /, '')}`);
+    } catch (e) { toast(e.message, true); }
+    speak(completed ? `Time is up, sir. ${mins} minutes${f.topic ? ` on ${f.topic}` : ''}, well spent. Perhaps a short break.` : `Focus ended after ${mins} minutes, sir.`, { force: completed });
+    for (const a of state.heldAlerts || []) addMsg('alert', '', '⚠ (while you were focusing) ' + esc(a.text));
+    state.heldAlerts = [];
+  }
+  if (state.focus) { if (state.focus.end <= Date.now()) setTimeout(() => endFocus(true), 3000); else focusTimer = setInterval(focusTick, 1000); }
 
   // ------------------------------------------------------------ provider + session
   function setProvider(p) {
@@ -925,6 +988,9 @@
     if (v.trim()) { state.cmdHist = [...state.cmdHist.filter((x) => x !== v.trim()), v.trim()].slice(-50); store.set('cmdHist', state.cmdHist); }
     state.histPos = -1;
     if (/^\s*(help|\?|what can you do\??)\s*$/i.test(v) && !state.attachment) return showHelp();
+    if (state.focus && /^\s*(stop|end|cancel)( the)? focus( session)?\s*[.!]?\s*$/i.test(v)) return endFocus(false);
+    const fm = v.match(/^\s*(?:start (?:a )?)?focus(?: session)?(?: for)? (\d{1,3})\s*(?:min(?:ute)?s?)?(?: (?:on|for) (.+))?$/i);
+    if (fm) return startFocus(Number(fm[1]), (fm[2] || '').trim());
     const wantsFix = /\b(correct|fix|apply|repair|proofread)\b/i.test(v);
     if (state.attachment?.kind === 'image') {
       if (state.busy) return toast('Still working on the last request', true);
@@ -1281,11 +1347,15 @@
       else if (!e.allDay && start - now < 60 * 60000 && start > now) li.classList.add('soon');
       const dayTag = day !== lastDay && day !== todayStr ? `<span class="a-day">${day > todayStr ? 'TOMORROW' : ''}</span>` : '';
       lastDay = day;
-      li.innerHTML = `<span class="a-time">${dayTag}${e.allDay ? 'All day' : fmtTime(e.start)}</span><span><span class="a-title">${esc(e.title)}</span>${e.location ? `<span class="t-meta">${esc(e.location)}</span>` : ''}</span>`;
+      const mins = Math.round((start - now) / 60000);
+      const when = !e.allDay && mins > 0 && mins <= 120 ? `in ${mins < 60 ? mins + ' min' : Math.floor(mins / 60) + ' h ' + (mins % 60 ? (mins % 60) + ' min' : '')}`.trim() : !e.allDay && start <= now && end > now ? 'now' : '';
+      const meta = [when, e.location].filter(Boolean).join(' · ');
+      li.innerHTML = `<span class="a-time">${dayTag}${e.allDay ? 'All day' : fmtTime(e.start)}</span><span><span class="a-title">${esc(String(e.title).replace(/^["“](.*)["”]$/, '$1'))}</span>${meta ? `<span class="t-meta">${esc(meta)}</span>` : ''}</span>`;
       ul.appendChild(li);
     }
   }
-  async function loadAgenda() { try { renderAgenda(await api('/api/agenda')); } catch (_) {} }
+  async function loadAgenda() { try { state.agenda = await api('/api/agenda'); renderAgenda(state.agenda); } catch (_) {} }
+  setInterval(() => { if (state.agenda) renderAgenda(state.agenda); }, 60000);
   $('#agenda-refresh').addEventListener('click', async () => {
     $('#agenda-refresh').classList.add('spin');
     try { await post('/api/agenda/refresh', {}); } catch (e) { toast(e.message, true); }
@@ -1456,12 +1526,14 @@
     const es = new EventSource('/api/events');
     // Reconnected after a server restart: refresh status (and notice an upgrade).
     es.addEventListener('open', () => { if (state.sseOpened) { loadStatus(); loadAgenda(); } state.sseOpened = true; });
-    es.addEventListener('agenda', (e) => { try { renderAgenda(JSON.parse(e.data)); } catch (_) {} });
+    es.addEventListener('agenda', (e) => { try { state.agenda = JSON.parse(e.data); renderAgenda(state.agenda); } catch (_) {} });
     es.addEventListener('config', () => { loadStatus().then(renderVoicePicker); toast('Settings refreshed, sir.'); });
     es.addEventListener('notice', (e) => { try { sys(JSON.parse(e.data).message); } catch (_) {} });
     es.addEventListener('alert', (e) => {
       let a; try { a = JSON.parse(e.data); } catch (_) { return; }
       if (a.kind === 'routine') return; // the routine card (below) shows and speaks it
+      // During a focus session only events starting soon get through; the rest wait till the end.
+      if (state.focus && a.kind !== 'event') { (state.heldAlerts = state.heldAlerts || []).push(a); return; }
       addMsg('alert', '', '⚠ ' + esc(a.text));
       toast('⚠ ' + a.text);
       if (!state.busy && !listening) { pauseWake(); speak(a.speak || a.text).then(resumeWake); }
