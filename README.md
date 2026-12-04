@@ -123,6 +123,7 @@ Replies are spoken by **Kokoro**, a free neural voice model that runs entirely o
 | `routinesFolder` | Where routine answers are filed (default `Resources/Routines`) |
 | `mailWatch` | Look for important unread email during the calendar check (default `true`) |
 | `uploadKeepDays` | Days to keep uploaded documents and pictures in `uploads/` (default 30) |
+| `reviewTimeoutMinutes` / `stallMinutes` | Team builds: time limit per reviewer (default 12) and how long any stage may go silent before it is stopped (default 12) |
 | `autoFallback` | Retry a failed request on the next engine (default `true`) |
 | `calendarToolPrefix` | Name prefix of your Google Calendar connector's tools |
 
