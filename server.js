@@ -85,6 +85,10 @@ function loadConfig() {
     agendaModel: c.agendaModel || 'haiku',
     notifications: c.notifications !== false,
     vaultSnapshots: c.vaultSnapshots !== false,
+    memoryFile: c.memoryFile || '_AI/JARVIS Memory.md',
+    routines: Array.isArray(c.routines) ? c.routines : [],
+    routinesFolder: c.routinesFolder || 'Resources/Routines',
+    autoFallback: c.autoFallback !== false,
   };
 }
 let CFG = loadConfig();
@@ -492,6 +496,7 @@ function persona(ws = 'vault') {
     `Style: an impeccably mannered English gentleman's gentleman: calm, precise, understated, with dry British wit. Use British spelling and phrasing. Address him as "sir" occasionally, not every line.`,
     `Your replies appear in a small console panel and may be read aloud: lead with the answer, keep it short (a few sentences or a tight list), use simple markdown, no tables unless asked.`,
     `When you change files, say in one line which notes you created or edited.`,
+    ...memoryLines(ws),
     ...(ws === 'code' ? [
       `CODE MODE: your working directory is ${CFG.codeWorkspace}, ${CFG.userName}'s folder for software projects (not the vault).`,
       'Build exactly what he asks, completely: create a new kebab-case subfolder per project unless he is continuing an existing one,',
@@ -506,6 +511,18 @@ function persona(ws = 'vault') {
     `Calendar: Google Calendar tools are available (list, search and get events; create events). Before creating an event, check for clashes with list_events. Use the time zone ${TZ}.`,
     ...(HAS_SPOTIFY ? [`Music: find tracks or playlists with the Spotify tools, then play them on this Mac by running \`${SPOTIFY_CTL} play <spotify: URI or open.spotify.com URL>\`. Other commands: \`${SPOTIFY_CTL} pause|resume|next|previous|status|volume <0-100>\`.`] : []),
   ].join('\n');
+}
+
+// What JARVIS remembers about the user, for every engine's instructions.
+function memoryLines(ws) {
+  const mem = memory.forPrompt();
+  const how = ws === 'vault'
+    ? `When he asks you to remember something, or states a lasting preference or fact about himself, add it as one short bullet (ending with " _(${today()})_") to "${CFG.memoryFile}" in the vault, creating it if needed; when he asks you to forget something, delete that bullet. Never store passwords, codes or financial details.`
+    : '';
+  return [
+    ...(mem ? [`What you remember about ${CFG.userName} (from "${CFG.memoryFile}"; use it quietly, do not recite it):`, mem] : []),
+    ...(how ? [how] : []),
+  ];
 }
 
 function nowStamp() {
@@ -695,9 +712,9 @@ function applyCorrections(docXml, corrections, tracked) {
   return { xml: outXml + docXml.slice(last), applied, skipped };
 }
 
-function claudeJson(prompt, timeoutMs = 600000) {
+function claudeJson(prompt, timeoutMs = 600000, model = CFG.claudeModel) {
   return new Promise((resolve, reject) => {
-    const args = ['-p', '--output-format', 'json', '--max-turns', '2', '--tools', '', ...(CFG.claudeModel ? ['--model', CFG.claudeModel] : []), '--', prompt];
+    const args = ['-p', '--output-format', 'json', '--max-turns', '2', '--tools', '', ...(model ? ['--model', model] : []), '--', prompt];
     const child = spawn(BIN.claude, args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', (d) => { out += d; });
@@ -710,7 +727,7 @@ function claudeJson(prompt, timeoutMs = 600000) {
         const r = JSON.parse(out);
         const txt = String(r.result || '');
         resolve(JSON.parse(txt.slice(txt.indexOf('{'), txt.lastIndexOf('}') + 1)));
-      } catch (e) { reject(new Error('could not read the list of corrections' + (err ? ': ' + err.trim().split('\n').pop() : ''))); }
+      } catch (e) { reject(new Error('could not read the answer' + (err ? ': ' + err.trim().split('\n').pop() : ''))); }
     });
   });
 }
@@ -1158,7 +1175,11 @@ async function handleChat(req, res, body) {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
-  const send = (event, data) => { if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+  let sawError = false;
+  const send = (event, data) => {
+    if (event === 'error' || (event === 'result' && data && data.isError)) sawError = true;
+    if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
   let calendarChanged = false;
   const onTool = (name) => { if (name.startsWith(CFG.calendarToolPrefix) && /create|update|delete|respond/.test(name)) calendarChanged = true; };
   const { bin, args } = { claude: buildClaude, gemini: buildGemini, grok: buildGrok, codex: buildCodex }[provider](message, sessionId, ws);
@@ -1189,8 +1210,10 @@ async function handleChat(req, res, body) {
   });
   child.stderr.on('data', (d) => { stderr = (stderr + d.toString()).slice(-4000); });
   child.on('error', (e) => { send('error', { message: `Could not start ${provider}: ${e.message}` }); });
+  const t0 = Date.now();
   child.on('close', (code, signal) => {
     finished = true;
+    if (signal !== 'SIGTERM' || gotResult) ledger.add({ provider, mode: 'single', ws, ok: gotResult && code === 0 && !sawError, ms: Date.now() - t0 });
     clearInterval(heartbeat);
     clearTimeout(killer);
     noteCache.at = 0;
@@ -1221,6 +1244,217 @@ async function handleChat(req, res, body) {
   res.on('close', () => { if (!finished) { log(`${provider} run aborted by HUD`); child.kill('SIGTERM'); } });
 }
 
+// ---------------------------------------------------------------- long-term memory
+// Lasting facts and preferences live in one plain note in the vault (_AI/JARVIS Memory.md by
+// default). Every engine sees it in its instructions; the HUD can list, add and forget lines.
+const memory = {
+  cache: { mtime: 0, text: '' },
+  file() { return path.join(CFG.vault, CFG.memoryFile); },
+  read() {
+    try {
+      const st = fs.statSync(this.file());
+      if (st.mtimeMs !== this.cache.mtime) this.cache = { mtime: st.mtimeMs, text: fs.readFileSync(this.file(), 'utf8') };
+    } catch (_) { this.cache = { mtime: 0, text: '' }; }
+    return this.cache.text;
+  },
+  items() {
+    return this.read().split('\n').map((l, i) => {
+      const raw = l.replace(/^\s*[-*]\s+/, '').trim();
+      const date = (raw.match(/_\((\d{4}-\d{2}-\d{2})\)_\s*$/) || [])[1] || null;
+      return { line: i, text: raw.replace(/\s*_\(\d{4}-\d{2}-\d{2}\)_\s*$/, ''), date, bullet: /^\s*[-*]\s+\S/.test(l) };
+    }).filter((x) => x.bullet).map(({ line, text, date }) => ({ line, text, date }));
+  },
+  forPrompt(limit = 6000) {
+    const items = this.items().map((x) => '- ' + x.text).join('\n');
+    return items.length > limit ? items.slice(-limit) : items;
+  },
+  async add(text) {
+    text = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+    if (!text) throw httpError(400, 'nothing to remember');
+    let cur = this.read();
+    if (!cur) cur = `---\ntype: ai-context\n---\n# JARVIS Memory\n\nLasting facts and preferences J.A.R.V.I.S. keeps about ${CFG.userName}. Edit freely.\n`;
+    if (this.items().some((x) => x.text.toLowerCase() === text.toLowerCase())) return { ok: true, duplicate: true };
+    await fsp.mkdir(path.dirname(this.file()), { recursive: true });
+    await fsp.writeFile(this.file(), cur.replace(/\n*$/, '\n') + `- ${text} _(${today()})_\n`);
+    return { ok: true };
+  },
+  async forget(line, text) {
+    const lines = this.read().split('\n');
+    const i = Number(line);
+    if (!(i >= 0 && i < lines.length) || !lines[i].includes(String(text || '').slice(0, 40))) throw httpError(409, 'memory changed, reload');
+    lines.splice(i, 1);
+    await fsp.writeFile(this.file(), lines.join('\n'));
+    return { ok: true };
+  },
+};
+
+// ---------------------------------------------------------------- the ledger: what every run cost
+// One line per run (engine, mode, duration, success). Feeds the HUD's Ledger panel and lets the
+// router rest an engine that keeps failing.
+const LEDGER_FILE = path.join(STATE_DIR, 'ledger.jsonl');
+const ledger = {
+  recent: [],
+  load() {
+    try {
+      const lines = fs.readFileSync(LEDGER_FILE, 'utf8').trim().split('\n').slice(-2000);
+      this.recent = lines.map((l) => { try { return JSON.parse(l); } catch (_) { return null; } }).filter(Boolean);
+      if (lines.length >= 2000) fs.writeFileSync(LEDGER_FILE, lines.join('\n') + '\n');
+    } catch (_) { this.recent = []; }
+  },
+  add(entry) {
+    const e = { at: Date.now(), ...entry, ms: Math.round(entry.ms || 0) };
+    this.recent.push(e);
+    if (this.recent.length > 2000) this.recent.shift();
+    try { fs.mkdirSync(STATE_DIR, { recursive: true }); fs.appendFileSync(LEDGER_FILE, JSON.stringify(e) + '\n'); } catch (_) {}
+  },
+  // An engine is "resting" after 2 failures in a row within 20 minutes.
+  resting(p) {
+    const mine = this.recent.filter((e) => e.provider === p && e.kind !== 'doctor').slice(-2);
+    return mine.length === 2 && mine.every((e) => !e.ok && Date.now() - e.at < 20 * 60000);
+  },
+  view() {
+    const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
+    const weekStart = dayStart.getTime() - 6 * 86400000;
+    const by = {};
+    for (const p of PROVIDERS) by[p] = { today: 0, week: 0, fails: 0, ms: 0, resting: this.resting(p) };
+    const modes = { single: 0, swarm: 0, team: 0, routine: 0 };
+    const days = [];
+    for (let i = 6; i >= 0; i--) days.push({ day: new Date(dayStart.getTime() - i * 86400000).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }), runs: 0 });
+    for (const e of this.recent) {
+      if (e.kind === 'doctor' || e.at < weekStart || !by[e.provider]) continue;
+      const b = by[e.provider];
+      b.week++;
+      const d = days[Math.floor((e.at - weekStart) / 86400000)];
+      if (d) d.runs++;
+      if (e.at >= dayStart.getTime()) {
+        b.today++; b.ms += e.ms;
+        if (!e.ok) b.fails++;
+        modes[e.mode] = (modes[e.mode] || 0) + 1;
+      }
+    }
+    return { engines: by, modes, days, doctor: readState('doctor', null) };
+  },
+};
+ledger.load();
+
+// ---------------------------------------------------------------- the doctor: is every engine signed in?
+// Sends each engine a tiny prompt in parallel and reports who answers.
+async function doctor() {
+  const results = {};
+  await Promise.all(PROVIDERS.map(async (p) => {
+    if (!BIN[p]) { results[p] = { ok: false, error: 'not installed' }; return; }
+    if (!engineOn(p)) { results[p] = { ok: false, error: 'disabled in config.json' }; return; }
+    const prompt = 'Health check. Reply with exactly: OK';
+    const args = {
+      claude: ['-p', '--output-format', 'stream-json', '--verbose', '--max-turns', '1', '--tools', '', '--model', 'haiku', '--', prompt],
+      codex: ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '--', prompt],
+      gemini: ['--output-format', 'stream-json', '--mode', 'accept-edits', '--disable-slash-commands', ...(CFG.geminiModel ? ['--model', CFG.geminiModel] : []), '-p', prompt],
+      grok: ['--output-format', 'streaming-json', '--permission-mode', 'dontAsk', '--no-alt-screen', ...(CFG.grokModel ? ['--model', CFG.grokModel] : []), '-p', prompt],
+    }[p];
+    const t0 = Date.now();
+    const r = await runAgent(p, args, () => {}, 120000, os.tmpdir());
+    const ok = !r.error && /\bok\b/i.test(r.text);
+    results[p] = { ok, ms: Date.now() - t0, error: ok ? '' : (r.error || `unexpected reply: ${r.text.slice(0, 80)}`).slice(0, 300) };
+    ledger.add({ provider: p, mode: 'single', kind: 'doctor', ok, ms: Date.now() - t0 });
+  }));
+  const report = { at: Date.now(), results };
+  writeState('doctor', report);
+  log('DOCTOR ▸ ' + PROVIDERS.map((p) => `${p}:${results[p].ok ? 'ok' : 'FAIL'}`).join(' '));
+  return report;
+}
+
+// ---------------------------------------------------------------- routines: scheduled prompts
+// config.json "routines": [{ "name": "Market check", "at": "08:30", "days": "weekdays",
+//   "prompt": "…", "engine": "claude" }]. JARVIS runs each one headless at its time, files the
+// answer in the vault, notifies, and shows it in the HUD.
+const DAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+function routineDue(r, now = new Date()) {
+  const m = String(r.at || '').match(/^(\d{1,2}):(\d{2})$/);
+  if (!m || !r.prompt || r.enabled === false) return false;
+  const d = String(r.days || 'daily').toLowerCase();
+  const dn = DAY_NAMES[now.getDay()];
+  const dayOk = d === 'daily' || (d === 'weekdays' && now.getDay() % 6 !== 0) || (d === 'weekends' && now.getDay() % 6 === 0) || d.split(/[\s,]+/).includes(dn);
+  const mins = now.getHours() * 60 + now.getMinutes() - (Number(m[1]) * 60 + Number(m[2]));
+  return dayOk && mins >= 0 && mins < 90; // catches up for 90 minutes after a sleep or restart
+}
+const routines = {
+  running: new Set(),
+  list() {
+    const st = readState('routines', {});
+    return (CFG.routines || []).map((r, i) => ({ id: i, name: r.name || `Routine ${i + 1}`, at: r.at, days: r.days || 'daily', engine: r.engine || 'claude', enabled: r.enabled !== false, last: st[r.name || i] || null, running: this.running.has(i) }));
+  },
+  async check() {
+    const st = readState('routines', {});
+    (CFG.routines || []).forEach((r, i) => {
+      const key = r.name || i;
+      if (routineDue(r) && (st[key]?.day !== today()) && !this.running.has(i)) this.run(i, true).catch((e) => log('Routine failed: ' + e.message));
+    });
+  },
+  async run(i, scheduled = false) {
+    const r = (CFG.routines || [])[i];
+    if (!r) throw httpError(404, 'no such routine');
+    const name = r.name || `Routine ${i + 1}`;
+    const engine = engineOn(r.engine) ? r.engine : ['claude', 'gemini', 'grok', 'codex'].find(engineOn);
+    if (!engine) throw httpError(503, 'No AI engines are available.');
+    this.running.add(i);
+    const st = readState('routines', {});
+    // "day" marks the scheduled run as done; a manual "Run now" leaves today's scheduled run in place.
+    const day = scheduled ? today() : st[r.name || i]?.day || null;
+    st[r.name || i] = { day, at: Date.now(), status: 'running' };
+    writeState('routines', st);
+    broadcast('routine', { name, status: 'running' });
+    log(`ROUTINE ▸ ${name} (${engine})`);
+    const t0 = Date.now();
+    const prompt = `${r.prompt}\n\n(This is the scheduled routine "${name}". Do not ask questions: give the finished answer.)`;
+    const result = await runAgent(engine, swarmArgs(engine, prompt), () => {}, (r.timeoutMinutes || 10) * 60000);
+    this.running.delete(i);
+    ledger.add({ provider: engine, mode: 'routine', ok: !result.error && !!result.text, ms: Date.now() - t0 });
+    let file = null;
+    if (result.text) {
+      const rel = path.join(CFG.routinesFolder, `${name.replace(/[\\/:*?"<>|]/g, '-')} ${today()}.md`);
+      try {
+        await fsp.mkdir(path.join(CFG.vault, path.dirname(rel)), { recursive: true });
+        await fsp.writeFile(path.join(CFG.vault, rel), `---\ntype: routine\nroutine: ${name}\nengine: ${engine}\ndate: ${today()}\n---\n# ${name}, ${nowStamp()}\n\n${result.text}\n`);
+        file = rel;
+      } catch (e) { log('Could not file routine: ' + e.message); }
+    }
+    const done = { day, at: Date.now(), status: result.text ? 'done' : 'failed', file, error: result.error || '' };
+    const st2 = readState('routines', {}); st2[r.name || i] = done; writeState('routines', st2);
+    broadcast('routine', { name, status: done.status, text: result.text.slice(0, 4000), file, error: done.error });
+    if (result.text) alerts.fire({ kind: 'routine', text: `${name} is ready.`, speak: '' });
+    return done;
+  },
+  // config.json is the single source of truth; the watcher reloads it after each change too.
+  async edit(fn) {
+    const file = path.join(ROOT, 'config.json');
+    const c = JSON.parse(await fsp.readFile(file, 'utf8'));
+    c.routines = Array.isArray(c.routines) ? c.routines : [];
+    const out = fn(c.routines);
+    await fsp.writeFile(file, JSON.stringify(c, null, 2) + '\n');
+    CFG = loadConfig();
+    return out;
+  },
+  // "every weekday at 8:30 give me the market news" becomes a routine, parsed by a quick Claude call.
+  async addFromText(message) {
+    if (!BIN.claude) throw httpError(503, 'Setting up routines needs Claude.');
+    const avail = PROVIDERS.filter(engineOn);
+    const r = await claudeJson([
+      'Turn this request into a scheduled routine for a personal assistant.',
+      `<request>${String(message).slice(0, 1000)}</request>`,
+      `Engines: ${avail.join(', ')}. claude = all-round, the only one with Google Calendar; grok = live news, X/Twitter, markets; gemini = long reading and research; codex = code.`,
+      'Reply with JSON only: {"name":"<2-4 word title>","at":"HH:MM" (24h),"days":"daily"|"weekdays"|"weekends"|"mon,wed,...","prompt":"<the full instruction to run each time, addressed to the assistant, self-contained>","engine":"<engine>"}',
+      'If no time is given use "08:00". If the request is not a recurring task, reply {"error":"<why>"}.',
+    ].join('\n'), 60000, CFG.routerModel);
+    if (r.error) throw httpError(400, r.error);
+    if (!/^\d{1,2}:\d{2}$/.test(r.at || '') || !r.prompt) throw httpError(400, 'I could not make out when or what, sir.');
+    const days = /^(daily|weekdays|weekends|((mon|tue|wed|thu|fri|sat|sun)[, ]*)+)$/i.test(r.days || '') ? String(r.days).toLowerCase() : 'daily';
+    const routine = { name: String(r.name || 'Routine').slice(0, 40), at: r.at.padStart(5, '0'), days, prompt: String(r.prompt).slice(0, 2000), engine: avail.includes(r.engine) ? r.engine : 'claude' };
+    await this.edit((list) => { list.push(routine); });
+    log(`ROUTINE added ▸ ${routine.name} at ${routine.at} (${routine.days}, ${routine.engine})`);
+    return routine;
+  },
+};
+
 // ---------------------------------------------------------------- AUTO routing
 // JARVIS decides which engine (or the whole swarm) handles each request, and whether it is a
 // vault task or a coding task. Obvious cases are decided instantly; the rest by a quick, cheap
@@ -1235,6 +1469,7 @@ function heuristicRoute(message, avail) {
   const named = m.match(/\b(?:ask|use|with|via)\s+(claude|codex|gemini|grok)\b/);
   if (named && avail.includes(named[1])) return { mode: 'single', engine: named[1], workspace: CODE_RE.test(m) ? 'code' : 'vault', reason: `you asked for ${named[1]}` };
   if (/\b(team|together|all (the )?(agents|ais|models) (to )?(build|make|code|work))/.test(m) && CODE_RE.test(m)) return { mode: 'team', engine: pick('claude'), workspace: 'code', reason: 'you asked for the whole team' };
+  if (/\b(every|each)\s+(day|morning|evening|night|weekday|weekend|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b/.test(m) && /\b(at|around|by)\s+\d|\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\b(morning|evening)\b/.test(m) && !CODE_RE.test(m)) return { mode: 'routine', engine: pick('claude'), workspace: 'vault', reason: 'a recurring task, so a routine' };
   if (/\b(swarm|all (the )?(models|ais)|second opinion|every model)\b/.test(m)) return { mode: 'swarm', engine: pick('claude'), workspace: 'vault', reason: 'you asked for every model' };
   return null;
 }
@@ -1249,7 +1484,9 @@ function keywordRoute(message, avail) {
 }
 
 async function routeRequest(message, last) {
-  const avail = PROVIDERS.filter(engineOn);
+  const on = PROVIDERS.filter(engineOn);
+  const fresh = on.filter((p) => !ledger.resting(p)); // skip engines that just failed twice running
+  const avail = fresh.length ? fresh : on;
   if (!avail.length) throw httpError(503, 'No AI engines are installed.');
   const quick = heuristicRoute(message, avail);
   if (quick) return { ...quick, by: 'rule' };
@@ -1263,10 +1500,11 @@ async function routeRequest(message, last) {
     'grok: real-time news, X/Twitter, trends, current events; blunt opinions.',
     'mode "swarm" = ask every engine and merge: only for important decisions, comparisons, predictions or fact checks. Never for coding, file edits, calendar or music.',
     'mode "team" = all engines build software together (one plans, one builds, others review, then fixes): use for building a NEW app, game, website or program of any real size. Use "single" with workspace "code" only for tiny scripts, quick fixes or changes to an existing project.',
+    'mode "routine" = the user wants something done automatically on a schedule (every day/weekday/Monday at a time). Engine and workspace do not matter for it.',
     'workspace "code" = the user wants software built, run or changed (apps, scripts, websites, games, bots). Otherwise "vault" (notes, tasks, calendar, questions, research, music).',
     last && last.engine ? `Previous request went to ${last.engine} (${last.workspace}): "${String(last.message || '').slice(0, 160)}". If this is a follow-up, keep the same engine and workspace.` : '',
     `Request: """${message.slice(0, 1500)}"""`,
-    'Reply with JSON only: {"mode":"single"|"swarm"|"team","engine":"<engine>","workspace":"vault"|"code","reason":"<max 8 words>"}',
+    'Reply with JSON only: {"mode":"single"|"swarm"|"team"|"routine","engine":"<engine>","workspace":"vault"|"code","reason":"<max 8 words>"}',
   ].filter(Boolean).join('\n');
   const args = ['-p', '--output-format', 'json', '--max-turns', '1', '--tools', '',
     ...(CFG.routerModel ? ['--model', CFG.routerModel] : []), '--', prompt];
@@ -1281,7 +1519,7 @@ async function routeRequest(message, last) {
     });
     const r = JSON.parse(String(JSON.parse(out).result || '').match(/\{[\s\S]*\}/)[0]);
     const engine = avail.includes(r.engine) ? r.engine : (avail.includes('claude') ? 'claude' : avail[0]);
-    const mode = (r.mode === 'swarm' || r.mode === 'team') && avail.length > 1 ? r.mode : 'single';
+    const mode = r.mode === 'routine' ? 'routine' : (r.mode === 'swarm' || r.mode === 'team') && avail.length > 1 ? r.mode : 'single';
     return { mode, engine, workspace: mode === 'team' || r.workspace === 'code' ? 'code' : 'vault', reason: String(r.reason || '').slice(0, 80), by: 'router' };
   } catch (e) {
     log('Router fell back to keywords: ' + e.message);
@@ -1373,7 +1611,7 @@ async function handleTeam(req, res, body) {
   const stage = (st, args) => {
     send('stage', { id: st.id, state: 'working' });
     const emit = (ev, d) => { if (['text', 'tool', 'error'].includes(ev)) send('stage-ev', { id: st.id, ev, ...d }); };
-    const p = runAgent(st.agent, args, emit, timeout, CFG.codeWorkspace);
+    const p = runAgent(st.agent, args, emit, timeout, CFG.codeWorkspace, 'team');
     if (emit.child) children.push(emit.child);
     return p.then((r) => { send('stage', { id: st.id, state: r.text ? 'done' : 'failed', error: r.error }); return r; });
   };
@@ -1457,7 +1695,8 @@ function swarmArgs(provider, prompt) {
 }
 
 // Run one engine headless and collect its reply. `emit(event, data)` forwards live progress.
-function runAgent(provider, args, emit, timeoutMs, cwd = CFG.vault) {
+function runAgent(provider, args, emit, timeoutMs, cwd = CFG.vault, mode = null) {
+  const t0 = Date.now();
   return new Promise((resolve) => {
     let text = '', error = '', stderr = '', done = false;
     const send = (ev, d) => {
@@ -1483,6 +1722,7 @@ function runAgent(provider, args, emit, timeoutMs, cwd = CFG.vault) {
       clearTimeout(timer);
       if (done) return; done = true;
       if (!text.trim() && !error) error = stderr.trim().split('\n').slice(-2).join(' ') || 'no answer';
+      if (mode) ledger.add({ provider, mode, ok: !error && !!text.trim(), ms: Date.now() - t0 });
       resolve({ text: text.trim(), error });
     });
     runAgent.children.add(child);
@@ -1514,7 +1754,7 @@ async function handleSwarm(req, res, body) {
   // 1. Every agent answers in parallel.
   const results = await Promise.all(agents.map((agent) => {
     const emit = (ev, d) => { if (['text', 'tool', 'error'].includes(ev)) send('agent', { agent, ev, ...d }); };
-    const p = runAgent(agent, swarmArgs(agent, message), emit, timeout);
+    const p = runAgent(agent, swarmArgs(agent, message), emit, timeout, CFG.vault, 'swarm');
     if (emit.child) children.push(emit.child);
     return p.then((r) => { send('agent-done', { agent, ok: !r.error || !!r.text, error: r.error }); return { agent, ...r }; });
   }));
@@ -1534,7 +1774,7 @@ async function handleSwarm(req, res, body) {
       'and add one short line naming any real disagreement and which model you sided with. Under 180 words. Do not edit files.',
     ].join('\n\n');
     const emit = (ev, d) => { if (['text', 'error'].includes(ev)) send('final', { ev, ...d }); };
-    const p = runAgent(judge, swarmArgs(judge, prompt), emit, timeout);
+    const p = runAgent(judge, swarmArgs(judge, prompt), emit, timeout, CFG.vault, 'swarm');
     if (emit.child) children.push(emit.child);
     const r = await p;
     if (!r.text) send('final', { ev: 'text', text: answered[0].text });
@@ -1852,6 +2092,8 @@ const server = http.createServer(async (req, res) => {
         stats: fs.existsSync(CFG.vault) ? await vaultStats() : null,
         today: today(),
         previewPort: PREVIEW_PORT,
+        resting: PROVIDERS.filter((x) => ledger.resting(x)),
+        autoFallback: CFG.autoFallback,
         features: { spotify: HAS_SPOTIFY, snapshots: CFG.vaultSnapshots, autoBriefing: CFG.autoBriefing, alertMinutes: CFG.alertMinutes },
         tts: {
           engine: KOKORO_OK ? 'kokoro' : SAY_BIN ? 'macos' : 'browser',
@@ -1877,6 +2119,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/health') return sendJson(res, 200, await vaultHealth());
     if (req.method === 'GET' && p === '/api/prompts') return sendJson(res, 200, await protocolPrompts());
     if (req.method === 'GET' && p === '/api/briefing') return sendJson(res, 200, { due: briefingDue() });
+    if (req.method === 'GET' && p === '/api/memory') return sendJson(res, 200, { file: CFG.memoryFile, items: memory.items() });
+    if (req.method === 'GET' && p === '/api/ledger') return sendJson(res, 200, ledger.view());
+    if (req.method === 'GET' && p === '/api/routines') return sendJson(res, 200, routines.list());
     if (req.method === 'GET' && p === '/api/history') {
       const last = snap.last();
       return sendJson(res, 200, { enabled: CFG.vaultSnapshots, last: last && { label: last.label, at: last.at, count: last.files.length, files: last.files.slice(0, 25) } });
@@ -1902,6 +2147,25 @@ const server = http.createServer(async (req, res) => {
         const r = await routeRequest(String(body.message || '').trim(), body.last || null);
         log(`ROUTE ▸ ${r.mode === 'swarm' ? 'SWARM' : r.engine}${r.workspace === 'code' ? ' [code]' : ''} (${r.by}: ${r.reason})`);
         return sendJson(res, 200, r);
+      }
+      if (p === '/api/memory/add') return sendJson(res, 200, await memory.add(body.text));
+      if (p === '/api/memory/forget') return sendJson(res, 200, await memory.forget(body.line, body.text));
+      if (p === '/api/doctor') return sendJson(res, 200, await doctor());
+      if (p === '/api/routines/add') return sendJson(res, 200, await routines.addFromText(body.message));
+      if (p === '/api/routines/remove' || p === '/api/routines/toggle') {
+        const i = Number(body.id);
+        const out = await routines.edit((list) => {
+          if (!list[i] || (body.name && (list[i].name || `Routine ${i + 1}`) !== body.name)) throw httpError(409, 'routines changed, reload');
+          if (p.endsWith('remove')) return list.splice(i, 1)[0];
+          list[i].enabled = list[i].enabled === false; return list[i];
+        });
+        return sendJson(res, 200, out);
+      }
+      if (p === '/api/routines/run') {
+        const i = Number(body.id);
+        if (routines.running.has(i)) throw httpError(409, 'already running');
+        routines.run(i).catch((e) => log('Routine failed: ' + e.message));
+        return sendJson(res, 200, { ok: true });
       }
       if (p === '/api/undo') return sendJson(res, 200, await snap.undo());
       if (p === '/api/agenda/refresh') { agenda.refresh('requested'); return sendJson(res, 200, { ok: true }); }
@@ -1941,6 +2205,7 @@ server.listen(PORT, '127.0.0.1', () => {
   watchConfig();
   agenda.schedule();
   setInterval(() => alerts.check().catch((e) => log('Alert check failed: ' + e.message)), 30000);
+  setInterval(() => routines.check().catch((e) => log('Routine check failed: ' + e.message)), 30000);
   if (CFG.vaultSnapshots && fs.existsSync(CFG.vault)) snap.commit('JARVIS started').catch((e) => log('Vault history unavailable: ' + e.message));
   console.log('\n\x1b[36m   J.A.R.V.I.S. online\x1b[0m');
   console.log(`   HUD:    ${url}`);

@@ -36,5 +36,6 @@
   "vaultSnapshots": true,
   "disabledEngines": [],
   "routerModel": "haiku",
-  "codeWorkspace": "~/JARVIS-Code"
+  "codeWorkspace": "~/JARVIS-Code",
+  "routines": []
 }

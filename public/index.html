@@ -194,6 +194,22 @@
       <button data-h="streak" title="Days in a row with a daily note"><b id="h-streak">—</b><span>Streak</span><i><s id="hb-streak"></s></i></button>
     </div>
 
+    <div class="panel-head"><span>The Butler's Book</span><span class="head-actions"><button class="mini" id="doctor-btn" title="Check that every AI engine is signed in and answering">Roll Call</button></span></div>
+    <div class="book-tabs">
+      <button data-book="memory" class="active" title="What JARVIS remembers about you">Memory</button>
+      <button data-book="ledger" title="Which engines did the work, today and this week">Ledger</button>
+      <button data-book="routines" title="Prompts JARVIS runs on a schedule (config.json → routines)">Routines</button>
+    </div>
+    <div id="book-memory" class="book">
+      <form id="mem-form" class="inline-form" autocomplete="off">
+        <input id="mem-input" placeholder="Remember that…" maxlength="400">
+        <button title="Remember">+</button>
+      </form>
+      <ul id="mem-list" class="list mem"><li class="empty">Nothing remembered yet.</li></ul>
+    </div>
+    <div id="book-ledger" class="book" hidden></div>
+    <div id="book-routines" class="book" hidden></div>
+
     <div class="panel-head"><span>Memorandum</span><em>to the inbox</em></div>
     <form id="capture-form" autocomplete="off">
       <textarea id="capture-text" rows="3" placeholder="A thought, an idea, a link, sir…"></textarea>

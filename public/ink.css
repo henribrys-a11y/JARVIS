@@ -292,3 +292,10 @@ select.mini { background: rgba(252, 248, 238, .9); font-family: var(--body); fon
 
 /* keep the dial clean while thinking: the hands move, the paper stays still */
 .core.thinking .core-glow { animation: none; opacity: .12; }
+
+/* butler's book in ink */
+.book-tabs button { color: var(--muted); border-color: rgba(36, 44, 62, .28); font-family: var(--display); }
+.book-tabs button.active, .book-tabs button:hover { color: var(--cyan-2); border-color: rgba(36, 44, 62, .7); background: rgba(36, 44, 62, .1); }
+table.ledger td { border-top-color: rgba(36, 44, 62, .15); }
+.ledger-bars span { background: rgba(36, 44, 62, .55); }
+table.ledger i.bad, .list.routines small.bad { color: #8b2b25; }

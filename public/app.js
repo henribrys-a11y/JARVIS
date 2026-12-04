@@ -181,6 +181,11 @@
       $('#pill-codex').title = s.codex.version || 'Codex CLI not found';
       $('#pill-gemini').title = s.gemini?.version || 'Gemini CLI not found';
       $('#pill-grok').title = s.grok?.version || 'Grok CLI not found';
+      for (const p of ['claude', 'codex', 'gemini', 'grok']) {
+        const resting = (s.resting || []).includes(p);
+        $('#pill-' + p).classList.toggle('resting', resting);
+        if (resting) { $('b', $('#pill-' + p)).textContent = 'resting'; $('#pill-' + p).title += ' — failed twice running; AUTO skips it for 20 minutes'; }
+      }
       if (s.stats) {
         $('#st-notes').textContent = s.stats.notes;
         $('#st-inbox').textContent = s.stats.inbox;
@@ -372,7 +377,12 @@
   const sys = (t) => addMsg('sys', '', esc(t));
 
   // ------------------------------------------------------------ run an agent turn
-  async function run(message, { provider = state.provider, fresh = false, label = '', show = '', workspace = 'vault', routed = null } = {}) {
+  // If an engine fails without answering, hand the request to the next one that is up.
+  function fallbackFor(provider, workspace, tried) {
+    const order = workspace === 'code' ? ['claude', 'codex', 'gemini', 'grok'] : ['claude', 'gemini', 'grok', 'codex'];
+    return order.find((p) => !tried.includes(p) && state.status?.[p]?.available && !(state.status.resting || []).includes(p));
+  }
+  async function run(message, { provider = state.provider, fresh = false, label = '', show = '', workspace = 'vault', routed = null, tried = [] } = {}) {
     message = String(message || '').trim();
     if (!message || state.busy) { if (state.busy) toast('Still working on the last request', true); return; }
     if (provider === 'swarm') return runSwarm(message, { label, show });
@@ -387,6 +397,7 @@
       state.lastRoute = { engine: r.mode === 'swarm' ? 'swarm' : r.engine, workspace: r.workspace, message };
       if (r.mode === 'swarm') return runSwarm(message, { label: label || 'AUTO', show, reason: r.reason });
       if (r.mode === 'team') return runTeam(message, { label: label || 'AUTO', show, reason: r.reason });
+      if (r.mode === 'routine') return addRoutine(message, show);
       return run(message, { provider: r.engine, workspace: r.workspace, fresh, label, show, routed: r });
     }
     const sessKey = workspace === 'code' ? provider + ':code' : provider;
@@ -404,13 +415,13 @@
     state.busy = true;
     $('#send').hidden = true; $('#stop').hidden = false;
     setCore('thinking');
-    addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()}${label ? ' · ' + esc(label) : ''}`, esc(show || message));
+    if (!tried.length) addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()}${label ? ' · ' + esc(label) : ''}`, esc(show || message));
     const nice = provider.charAt(0).toUpperCase() + provider.slice(1);
     const tag = (routed ? 'chose ' : 'via ') + nice + (workspace === 'code' ? ', in the workshop' : '');
     const box = addMsg('ai', `J.A.R.V.I.S. <span class="tag">— ${tag}</span>`, '<div class="tools"></div><div class="md cursor"><span class="thinking-dots">thinking</span></div>');
     const toolsEl = $('.tools', box), out = $('.md', box);
     if (routed) toolsEl.innerHTML = `<div class="tool route"><b>Why</b>${esc(routed.reason || '')}${workspace === 'code' ? ' · working in the workshop' : ''}</div>`;
-    let text = '', finalText = '', sawText = false, hadError = false, newParagraph = false;
+    let text = '', finalText = '', sawText = false, hadError = false, newParagraph = false, aborted = false;
     const render = () => { out.innerHTML = md(text) || '<span class="thinking-dots">working</span>'; scroll(); };
 
     const ctrl = new AbortController();
@@ -443,7 +454,7 @@
         }
       }
     } catch (e) {
-      if (e.name === 'AbortError') { sys('Request aborted.'); }
+      if (e.name === 'AbortError') { aborted = true; sys('Request aborted.'); }
       else { hadError = true; addMsg('err', '', esc(e.message)); }
     }
 
@@ -483,6 +494,12 @@
     $('#send').hidden = false; $('#stop').hidden = true;
     setCore(hadError ? 'error' : 'idle');
     const reply = finalText || text;
+    const next = hadError && !aborted && !reply.trim() && state.status?.autoFallback !== false && !message.startsWith('/') ? fallbackFor(provider, workspace, [...tried, provider]) : null;
+    if (next) {
+      sys(`${provider.charAt(0).toUpperCase() + provider.slice(1)} could not oblige; handing the matter to ${next.charAt(0).toUpperCase() + next.slice(1)}.`);
+      await loadStatus();
+      return run(message, { provider: next, fresh: true, label, show, workspace, routed: { reason: `${provider} failed, so ${next} took over` }, tried: [...tried, provider] });
+    }
     if (hadError) { state.convo = false; setTimeout(() => setCore('idle'), 2500); resumeWake(); }
     else {
       // In a debrief, keep the conversation going hands-free while JARVIS is asking questions.
@@ -493,7 +510,7 @@
       });
       if (workspace === 'code') offerWorkshop(runStart);
     }
-    loadTasks(); loadNotes(); loadStatus(); loadHealth(); loadHistory();
+    loadTasks(); loadNotes(); loadStatus(); loadHealth(); loadHistory(); loadBook();
   }
 
   // ------------------------------------------------------------ team build: every AI builds together
@@ -1128,6 +1145,107 @@
   }));
   function runSpecialCmd(cmd, label) { run(cmd, { provider: 'claude', fresh: true, label }); }
 
+  // ------------------------------------------------------------ the butler's book: memory, ledger, routines
+  state.book = store.get('book', 'memory');
+  function showBook(name) {
+    state.book = name; store.set('book', name);
+    $$('.book-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.book === name));
+    $$('.book').forEach((el) => { el.hidden = el.id !== 'book-' + name; });
+    loadBook();
+  }
+  $$('.book-tabs button').forEach((b) => b.addEventListener('click', () => showBook(b.dataset.book)));
+  function loadBook() {
+    if (state.book === 'memory') return loadMemory();
+    if (state.book === 'ledger') return loadLedger();
+    if (state.book === 'routines') return loadRoutines();
+  }
+  async function loadMemory() {
+    let m; try { m = await api('/api/memory'); } catch (_) { return; }
+    const ul = $('#mem-list');
+    ul.innerHTML = m.items.length ? '' : '<li class="empty">Nothing remembered yet. Type a fact above, or say “remember that…”.</li>';
+    for (const it of m.items.slice().reverse()) {
+      const li = document.createElement('li');
+      li.innerHTML = `<span class="mem-text">${esc(it.text.replace(/\s*_\(\d{4}-\d{2}-\d{2}\)_\s*$/, ''))}</span><button class="mini x" title="Forget this">×</button>`;
+      $('button', li).onclick = async () => {
+        try { await post('/api/memory/forget', { line: it.line, text: it.text }); toast('Forgotten, sir.'); } catch (e) { toast(e.message, true); }
+        loadMemory();
+      };
+      ul.appendChild(li);
+    }
+  }
+  $('#mem-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const v = $('#mem-input').value.trim(); if (!v) return;
+    try { const r = await post('/api/memory/add', { text: v }); $('#mem-input').value = ''; toast(r.duplicate ? 'I already knew that, sir.' : 'Noted, sir. I shall remember.'); } catch (err) { toast(err.message, true); }
+    loadMemory();
+  });
+  async function loadLedger() {
+    let l; try { l = await api('/api/ledger'); } catch (_) { return; }
+    const max = Math.max(1, ...l.days.map((d) => d.runs));
+    const doc = l.doctor;
+    const rows = Object.entries(l.engines).map(([p, e]) => {
+      const dr = doc?.results?.[p];
+      const health = e.resting ? '<i class="bad" title="Failed twice running; AUTO is resting it for 20 minutes">resting</i>'
+        : dr ? (dr.ok ? `<i class="ok" title="Answered the last roll call in ${(dr.ms / 1000).toFixed(1)}s">✓</i>` : `<i class="bad" title="${esc(dr.error)}">✗</i>`) : '';
+      return `<tr><td>${p}</td><td>${e.today}</td><td>${e.week}</td><td>${e.today ? Math.round(e.ms / e.today / 1000) + 's' : '—'}</td><td>${e.fails || ''}</td><td>${health}</td></tr>`;
+    }).join('');
+    $('#book-ledger').innerHTML = `
+      <table class="ledger"><thead><tr><th></th><th>Today</th><th>Week</th><th>Avg</th><th>Fails</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="ledger-bars" title="Runs per day, last 7 days">${l.days.map((d) => `<span style="height:${Math.max(3, (d.runs / max) * 100)}%" title="${d.day}: ${d.runs} runs"></span>`).join('')}</div>
+      <div class="ledger-foot">Today: ${l.modes.single || 0} single · ${l.modes.swarm || 0} council · ${l.modes.team || 0} team · ${l.modes.routine || 0} routine${doc ? ` · roll call ${ago(doc.at)}` : ''}</div>`;
+  }
+  async function addRoutine(message, show = '') {
+    addMsg('user', (state.status?.user || 'YOU').toUpperCase(), esc(show || message));
+    state.busy = true; setCore('thinking', 'Entering it in the book…');
+    try {
+      const r = await post('/api/routines/add', { message });
+      const when = `${r.days === 'daily' ? 'every day' : r.days === 'weekdays' ? 'every weekday' : r.days === 'weekends' ? 'at weekends' : 'on ' + r.days} at ${r.at}`;
+      const reply = `Very good, sir. “${r.name}” is in the book: ${when}, handled by ${r.engine.charAt(0).toUpperCase() + r.engine.slice(1)}. Each answer is filed in the library and I shall announce it.`;
+      addMsg('ai', 'J.A.R.V.I.S. <span class="tag">— a new routine</span>', `<div class="md">${md(reply + '\n\n> ' + r.prompt)}</div>`);
+      speak(reply);
+      showBook('routines');
+    } catch (e) { addMsg('err', '', esc(e.message)); }
+    state.busy = false; setCore('idle');
+  }
+  async function loadRoutines() {
+    let list; try { list = await api('/api/routines'); } catch (_) { return; }
+    const el = $('#book-routines');
+    if (!list.length) {
+      el.innerHTML = `<div class="empty-note">No routines yet. Ask me, for instance: <em>“every weekday at 8:30, give me the market news”</em>, and I shall add one to config.json.</div>`;
+      return;
+    }
+    el.innerHTML = '<ul class="list routines"></ul>';
+    for (const r of list) {
+      const li = document.createElement('li');
+      const last = r.last ? (r.last.status === 'running' ? 'running…' : `${r.last.status} ${ago(r.last.at)}`) : 'not yet run';
+      li.innerHTML = `<div><b>${esc(r.name)}</b><small>${esc(r.at || '?')} · ${esc(r.days)} · ${esc(r.engine)}${r.enabled ? '' : ' · paused'}</small><small class="${r.last?.status === 'failed' ? 'bad' : ''}">${esc(last)}</small></div><span><button class="mini open" ${r.last?.file ? '' : 'hidden'}>Read</button><button class="mini run" ${r.running ? 'disabled' : ''}>Run</button><button class="mini pause" title="${r.enabled ? 'Pause' : 'Resume'}">${r.enabled ? 'Ⅱ' : '▶'}</button><button class="mini x" title="Remove this routine">×</button></span>`;
+      const edit = async (what) => {
+        if (what === 'remove' && !confirm(`Remove the routine “${r.name}”?`)) return;
+        try { await post('/api/routines/' + what, { id: r.id, name: r.name }); } catch (e) { toast(e.message, true); }
+        loadRoutines();
+      };
+      $('.pause', li).onclick = () => edit('toggle');
+      $('.x', li).onclick = () => edit('remove');
+      $('.run', li).onclick = async () => { try { await post('/api/routines/run', { id: r.id }); toast(`Running “${r.name}”, sir.`); setTimeout(loadRoutines, 800); } catch (e) { toast(e.message, true); } };
+      $('.open', li).onclick = () => openNote(r.last.file);
+      el.firstChild.appendChild(li);
+    }
+  }
+  $('#doctor-btn').addEventListener('click', async () => {
+    const b = $('#doctor-btn');
+    if (b.disabled) return;
+    b.disabled = true; b.textContent = 'Calling the roll…';
+    sys('Calling the roll: asking every engine to answer. This takes up to a minute.');
+    try {
+      const r = await post('/api/doctor', {});
+      const lines = Object.entries(r.results).map(([p, x]) => `- **${p}**: ${x.ok ? `present (${(x.ms / 1000).toFixed(1)}s)` : `absent — ${x.error}`}`);
+      const bad = Object.values(r.results).filter((x) => !x.ok).length;
+      addMsg('sys', '', md(`**Roll call**${bad ? '' : ': the full staff is present, sir.'}\n${lines.join('\n')}${bad ? '\n\nTo sign one back in, open Terminal and run `claude`, `codex login`, `agy` or `grok login`.' : ''}`));
+    } catch (e) { addMsg('err', '', esc(e.message)); }
+    b.disabled = false; b.textContent = 'Roll Call';
+    showBook('ledger'); loadStatus();
+  });
+
   // ------------------------------------------------------------ undo
   async function loadHistory() {
     try {
@@ -1148,7 +1266,7 @@
       sys(`Undone: “${r.label}”. ${r.restored.length} file${r.restored.length === 1 ? '' : 's'} put back.${r.skipped.length ? ` Skipped (edited again since): ${r.skipped.join(', ')}.` : ''}`);
       toast('Undone, sir.');
     } catch (e) { toast(e.message, true); }
-    loadTasks(); loadNotes(); loadStatus(); loadHealth(); loadHistory();
+    loadTasks(); loadNotes(); loadStatus(); loadHealth(); loadHistory(); loadBook();
   }
   $('#undo').addEventListener('click', undoLast);
 
@@ -1162,7 +1280,17 @@
       let a; try { a = JSON.parse(e.data); } catch (_) { return; }
       addMsg('alert', '', '⚠ ' + esc(a.text));
       toast('⚠ ' + a.text);
+      if (a.kind === 'routine') return; // the routine card below speaks for itself
       if (!state.busy && !listening) { pauseWake(); speak(a.speak || a.text).then(resumeWake); }
+    });
+    es.addEventListener('routine', (e) => {
+      let r; try { r = JSON.parse(e.data); } catch (_) { return; }
+      if (state.book === 'routines') loadRoutines();
+      if (r.status === 'running') return sys(`Routine “${r.name}” under way.`);
+      if (r.status === 'failed') return addMsg('err', '', esc(`Routine “${r.name}” failed: ${r.error || 'no answer'}`));
+      const box = addMsg('ai', `J.A.R.V.I.S. <span class="tag">— routine: ${esc(r.name)}</span>`, `<div class="md">${md(r.text)}</div>`);
+      if (r.file) { const b = document.createElement('button'); b.className = 'mini'; b.textContent = 'Open the note'; b.onclick = () => openNote(r.file); box.appendChild(b); }
+      if (!state.busy && !listening) { pauseWake(); speak(`${r.name} is ready, sir.`).then(resumeWake); }
     });
     // EventSource reconnects by itself after a server restart.
   }
@@ -1194,6 +1322,7 @@
     if (s && s.tts) await line('Clearing my throat…', 'ok');
     bar.style.width = '75%';
     await Promise.all([loadTasks(), loadNotes(), loadAgenda(), loadHealth(), loadHistory()]);
+    showBook(state.book);
     connectEvents();
     if (s && !s.features?.spotify) $('#proto-music').hidden = true;
     await line('All is in order, sir.', 'ok', 420); bar.style.width = '100%';

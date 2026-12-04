@@ -406,3 +406,31 @@ button:disabled { opacity: .4; cursor: not-allowed; }
 .agent-card.stage { max-height: 170px; }
 .agent-card.stage.waiting { opacity: .45; }
 .agent-card .who-eng { font-style: italic; color: var(--muted); font-size: .9em; text-transform: none; letter-spacing: 0; }
+
+/* ---------- the butler's book: memory, ledger, routines ---------- */
+.book-tabs { display: flex; gap: 4px; margin: 0 0 8px; }
+.book-tabs button {
+  flex: 1; background: transparent; border: 1px solid var(--cyan-faint); color: var(--muted);
+  font-family: var(--display); font-size: 9px; letter-spacing: .18em; padding: 4px 8px; cursor: pointer;
+}
+.book-tabs button.active, .book-tabs button:hover { color: var(--cyan); border-color: var(--cyan-dim); background: var(--cyan-faint); }
+.book { margin-bottom: 10px; max-height: 230px; overflow-y: auto; }
+.list.mem li { display: flex; align-items: flex-start; gap: 6px; font-size: 14px; line-height: 1.35; }
+.list.mem .mem-text { flex: 1; }
+.list.mem .x { padding: 0 6px; opacity: .45; }
+.list.mem li:hover .x { opacity: 1; }
+table.ledger { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+table.ledger th { font-family: var(--display); font-size: 8px; letter-spacing: .14em; color: var(--muted); font-weight: 500; text-align: right; padding: 2px 4px; }
+table.ledger td { text-align: right; padding: 3px 4px; border-top: 1px solid var(--cyan-faint); }
+table.ledger td:first-child { text-align: left; text-transform: capitalize; }
+table.ledger i { font-style: normal; font-size: 12px; }
+table.ledger i.ok { color: var(--cyan); } table.ledger i.bad { color: var(--red); }
+.ledger-bars { display: flex; align-items: flex-end; gap: 4px; height: 36px; margin: 8px 0 4px; }
+.ledger-bars span { flex: 1; background: var(--cyan-dim); min-height: 2px; }
+.ledger-foot, .empty-note { font-size: 12px; color: var(--muted); line-height: 1.4; }
+.list.routines li { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.list.routines small { display: block; font-size: 11px; color: var(--muted); }
+.list.routines small.bad { color: var(--red); }
+.list.routines span { display: flex; gap: 4px; flex-shrink: 0; }
+.pill.resting i { background: var(--amber) !important; box-shadow: none !important; }
+.pill.resting b { color: var(--amber); }
