@@ -1,0 +1,40 @@
+{
+  "userName": "Henri",
+  "vault": "~/Documents/Obsidian Vault",
+  "port": 7777,
+  "todoFile": "Areas/To-do.md",
+  "todoSection": "## Today",
+  "dailyFolder": "Areas/Daily",
+  "inboxFolder": "Inbox",
+  "ignoreFolders": [
+    "copilot",
+    "node_modules"
+  ],
+  "claudeModel": "",
+  "codexModel": "",
+  "claudeExtraTools": [
+    "mcp__claude_ai_Google_Calendar__list_events",
+    "mcp__claude_ai_Google_Calendar__get_event",
+    "mcp__claude_ai_Google_Calendar__search_events",
+    "mcp__claude_ai_Google_Calendar__suggest_time",
+    "mcp__claude_ai_Google_Calendar__create_event",
+    "mcp__claude_ai_Spotify__search",
+    "mcp__claude_ai_Spotify__generate_playlist",
+    "mcp__claude_ai_Spotify__get_currently_playing"
+  ],
+  "claudePermissionMode": "acceptEdits",
+  "codexSandbox": "workspace-write",
+  "runTimeoutMinutes": 15,
+  "ttsVoice": "bm_george",
+  "ttsSpeed": 0.95,
+  "ttsFx": true,
+  "autoBriefing": true,
+  "alertMinutes": 10,
+  "agendaRefreshMinutes": 60,
+  "agendaModel": "haiku",
+  "notifications": true,
+  "vaultSnapshots": true,
+  "disabledEngines": [],
+  "routerModel": "haiku",
+  "codeWorkspace": "~/JARVIS-Code"
+}

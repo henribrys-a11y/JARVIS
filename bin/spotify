@@ -1,0 +1,47 @@
+#!/bin/zsh
+# Control the Spotify desktop app on this Mac. Used by JARVIS (Claude may run this script).
+#   spotify play <spotify:URI | https://open.spotify.com/...>
+#   spotify pause | resume | next | previous | status | volume <0-100>
+set -u
+
+osa() { /usr/bin/osascript -e "$@"; }
+
+ensure_running() {
+  if ! pgrep -xq Spotify; then
+    open -a Spotify
+    for i in {1..20}; do pgrep -xq Spotify && break; sleep 0.5; done
+    sleep 2
+  fi
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  play)
+    ref="${2:-}"
+    # Turn https://open.spotify.com/playlist/ID?si=… into spotify:playlist:ID
+    if [[ "$ref" =~ '^https://open\.spotify\.com/(intl-[a-z]+/)?(track|album|playlist|artist|episode|show)/([A-Za-z0-9]+)' ]]; then
+      ref="spotify:${match[2]}:${match[3]}"
+    fi
+    if [[ ! "$ref" =~ '^spotify:(track|album|playlist|artist|episode|show):[A-Za-z0-9]+$' ]]; then
+      echo "Usage: spotify play <spotify:type:id | open.spotify.com URL>" >&2; exit 2
+    fi
+    ensure_running
+    /usr/bin/osascript -e 'on run argv' -e 'tell application "Spotify" to play track (item 1 of argv)' -e 'end run' "$ref"
+    sleep 1; exec "$0" status ;;
+  pause)    osa 'tell application "Spotify" to pause'; echo "Paused." ;;
+  resume)   ensure_running; osa 'tell application "Spotify" to play'; echo "Playing." ;;
+  next)     osa 'tell application "Spotify" to next track'; sleep 1; exec "$0" status ;;
+  previous) osa 'tell application "Spotify" to previous track'; sleep 1; exec "$0" status ;;
+  volume)
+    v="${2:-}"
+    [[ "$v" =~ '^[0-9]+$' ]] && (( v <= 100 )) || { echo "Usage: spotify volume <0-100>" >&2; exit 2; }
+    osa "tell application \"Spotify\" to set sound volume to $v"; echo "Volume $v." ;;
+  status)
+    if ! pgrep -xq Spotify; then echo "Spotify is not running."; exit 0; fi
+    osa 'tell application "Spotify"
+      if player state is stopped then return "Stopped."
+      set t to current track
+      return (player state as string) & ": " & (name of t) & " — " & (artist of t)
+    end tell' ;;
+  *) echo "Unknown command: $cmd" >&2; exit 2 ;;
+esac

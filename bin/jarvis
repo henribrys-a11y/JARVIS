@@ -1,0 +1,55 @@
+#!/bin/zsh
+# Manage the JARVIS background service (macOS launchd agent).
+#   jarvis install    start JARVIS now and at every login (restarts it if it crashes)
+#   jarvis uninstall  remove the login service
+#   jarvis start | stop | restart | status | logs | open
+set -u
+ROOT="${0:A:h:h}"
+LABEL="local.jarvis.server"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
+PORT=$(/usr/bin/python3 -c "import json;print(json.load(open('$ROOT/config.json')).get('port',7777))" 2>/dev/null || echo 7777)
+NODE="$(PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" command -v node)"
+
+loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
+
+case "${1:-status}" in
+  install)
+    [ -n "$NODE" ] || { echo "Node.js not found."; exit 1; }
+    mkdir -p "$ROOT/logs" "$HOME/Library/LaunchAgents"
+    # Stop a copy started by hand (start.command / Terminal) so the port is free.
+    pkill -f "node $ROOT/server.js" 2>/dev/null; pkill -f "^node server.js" 2>/dev/null; sleep 1
+    cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$NODE</string><string>$ROOT/server.js</string></array>
+  <key>WorkingDirectory</key><string>$ROOT</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$ROOT/logs/jarvis.log</string>
+  <key>StandardErrorPath</key><string>$ROOT/logs/jarvis.log</string>
+</dict>
+</plist>
+EOF
+    loaded && launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+    launchctl bootstrap "$DOMAIN" "$PLIST" && echo "Installed. JARVIS now starts at login: http://localhost:$PORT" ;;
+  uninstall)
+    loaded && launchctl bootout "$DOMAIN/$LABEL"
+    rm -f "$PLIST"; echo "Login service removed." ;;
+  start)   loaded && launchctl kickstart "$DOMAIN/$LABEL" || echo "Not installed. Run: $0 install" ;;
+  stop)    loaded && launchctl kill SIGTERM "$DOMAIN/$LABEL" && echo "Stopped (starts again at next login, or: $0 start)." ;;
+  restart) loaded && launchctl kickstart -k "$DOMAIN/$LABEL" && echo "Restarted." || echo "Not installed. Run: $0 install" ;;
+  status)
+    if loaded; then launchctl print "$DOMAIN/$LABEL" | grep -E "state =|pid =" | sed 's/^[[:space:]]*//'; else echo "Login service not installed."; fi
+    lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1 && echo "Listening on http://localhost:$PORT" || echo "Not listening on port $PORT" ;;
+  logs)    tail -n 60 -f "$ROOT/logs/jarvis.log" ;;
+  open)    open "http://localhost:$PORT" ;;
+  *) echo "Usage: $0 install|uninstall|start|stop|restart|status|logs|open"; exit 2 ;;
+esac

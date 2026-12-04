@@ -1,0 +1,8 @@
+.state/
+.vault-history/
+.backup-*/
+logs/
+uploads/
+tts/
+node_modules/
+.DS_Store

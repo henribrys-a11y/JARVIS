@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>J.A.R.V.I.S.</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='40' fill='none' stroke='%23c9a45c' stroke-width='8'/><circle cx='50' cy='50' r='16' fill='%23c9a45c'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Cormorant+SC:wght@500;600&family=EB+Garamond:ital,wght@0,400;0,500;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="ink.css">
+<!-- <link rel="stylesheet" href="gentleman.css">  green-leather version -->
+</head>
+<body>
+<div class="bg-grid"></div>
+<canvas id="particles"></canvas>
+<div class="scanlines"></div>
+
+<!-- Boot sequence -->
+<div id="boot">
+  <div class="boot-inner">
+    <div class="boot-title">J.A.R.V.I.S.</div>
+    <div class="boot-sub">At your service</div>
+    <pre id="boot-log"></pre>
+    <div class="boot-bar"><span id="boot-progress"></span></div>
+  </div>
+</div>
+
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-ring" viewBox="0 0 40 40"><circle cx="20" cy="20" r="16"/><circle cx="20" cy="20" r="9"/><circle cx="20" cy="20" r="3"/></svg>
+    <div>
+      <h1>J.A.R.V.I.S.</h1>
+      <small id="greeting">One moment, sir…</small>
+    </div>
+  </div>
+  <div class="status-row">
+    <div class="pill" id="pill-vault"><i></i><span>VAULT</span><b>—</b></div>
+    <div class="pill" id="pill-claude"><i></i><span>CLAUDE</span><b>—</b></div>
+    <div class="pill" id="pill-codex"><i></i><span>CODEX</span><b>—</b></div>
+    <div class="pill" id="pill-gemini"><i></i><span>GEMINI</span><b>—</b></div>
+    <div class="pill" id="pill-grok"><i></i><span>GROK</span><b>—</b></div>
+  </div>
+  <div class="clock">
+    <div id="time">--:--:--</div>
+    <div id="date">—</div>
+  </div>
+</header>
+
+<main class="hud">
+  <!-- LEFT: objectives + protocols -->
+  <section class="panel left">
+    <div class="panel-head"><span>Engagements</span><span class="head-actions"><em id="agenda-age">—</em><button class="mini" id="agenda-refresh" title="Refresh from Google Calendar">↻</button></span></div>
+    <ul id="agenda" class="list agenda"><li class="empty">Loading calendar…</li></ul>
+
+    <div class="panel-head"><span>Affairs in Hand</span><em id="task-count">0</em></div>
+    <form id="task-form" class="inline-form" autocomplete="off">
+      <input id="task-input" placeholder="Add to the list, sir…" maxlength="300">
+      <button title="Add">+</button>
+    </form>
+    <div class="task-filter">
+      <button data-filter="open" class="active">Pending</button>
+      <button data-filter="todo">The List</button>
+      <button data-filter="done">Attended To</button>
+    </div>
+    <ul id="tasks" class="list"></ul>
+
+    <div class="panel-head"><span>Services</span><em>at your command</em></div>
+    <div class="protocols">
+      <button data-cmd="/daily" data-say="Generating today's briefing note.">
+        <span class="p-ico">◐</span><span>Daily Brief</span></button>
+      <button data-cmd="/process-inbox" data-say="Processing your inbox.">
+        <span class="p-ico">⇣</span><span>Sort the Post</span></button>
+      <button data-cmd="/weekly-review" data-say="Running the weekly review.">
+        <span class="p-ico">◎</span><span>Weekly Review</span></button>
+      <button data-cmd="/connect" data-say="Scanning for missing connections.">
+        <span class="p-ico">⌘</span><span>Connect Notes</span></button>
+      <button data-prompt="Look at my To-do note, today's daily note and active projects. What should I focus on right now? Give me the top 3 in order, one line each.">
+        <span class="p-ico">✦</span><span>What Now?</span></button>
+      <button data-prompt="Give me a quick status report on my second brain: inbox count, open to-dos, active projects and anything that looks stalled. Keep it to 5 lines.">
+        <span class="p-ico">≡</span><span>Status Report</span></button>
+      <button data-special="briefing">
+        <span class="p-ico">☀</span><span>Morning Brief</span></button>
+      <button data-special="debrief">
+        <span class="p-ico">☾</span><span>Evening Debrief</span></button>
+      <button data-special="music" id="proto-music">
+        <span class="p-ico">♫</span><span>Music, Please</span></button>
+      <button data-special="review" title="Upload a Word document (or PDF) for a full check">
+        <span class="p-ico">✒</span><span>Review a Document</span></button>
+      <button data-special="workshop" title="Your built programs: try, package and share them">
+        <span class="p-ico">⚒</span><span>The Workshop</span></button>
+    </div>
+  </section>
+
+  <!-- CENTER: core + console -->
+  <section class="center">
+    <div class="core-wrap">
+      <div id="core" class="core idle" title="Click to speak">
+        <svg viewBox="0 0 320 320">
+          <defs>
+            <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#fff3d2" stop-opacity=".9"/>
+              <stop offset="35%" stop-color="#e8c77a" stop-opacity=".55"/>
+              <stop offset="70%" stop-color="#9c7a3c" stop-opacity=".18"/>
+              <stop offset="100%" stop-color="#9c7a3c" stop-opacity="0"/>
+            </radialGradient>
+            <radialGradient id="dial" cx="45%" cy="40%" r="65%">
+              <stop offset="0%" stop-color="#f7efdb"/>
+              <stop offset="70%" stop-color="#e9dcbc"/>
+              <stop offset="100%" stop-color="#cdb98c"/>
+            </radialGradient>
+          </defs>
+          <g class="ring r-outer"><circle cx="160" cy="160" r="152" /></g>
+          <g class="ring r-ticks" id="ticks"></g>
+          <g class="ring r-arcs">
+            <path d="M160 22 A138 138 0 0 1 280 92" />
+            <path d="M298 160 A138 138 0 0 1 228 280" />
+            <path d="M160 298 A138 138 0 0 1 40 228" />
+            <path d="M22 160 A138 138 0 0 1 92 40" />
+          </g>
+          <g class="ring r-dash"><circle cx="160" cy="160" r="118" /></g>
+          <g class="ring r-segments" id="segments"></g>
+          <g class="ring r-inner"><circle cx="160" cy="160" r="70" /><circle cx="160" cy="160" r="60" class="thin"/></g>
+          <circle class="core-glow" cx="160" cy="160" r="150" fill="url(#glow)"/>
+          <circle class="face" cx="160" cy="160" r="84"/>
+          <g class="numerals"><text x="160" y="96">XII</text><text x="224" y="160">III</text><text x="160" y="224">VI</text><text x="96" y="160">IX</text></g>
+          <g class="hands">
+            <line class="hand-h" id="hand-h" x1="160" y1="166" x2="160" y2="124"/>
+            <line class="hand-m" id="hand-m" x1="160" y1="168" x2="160" y2="106"/>
+            <line class="hand-s" id="hand-s" x1="160" y1="176" x2="160" y2="96"/>
+            <circle class="pin" cx="160" cy="160" r="5"/>
+          </g>
+          <circle class="core-dot" cx="160" cy="160" r="14" />
+        </svg>
+        <div class="ripple"></div><div class="ripple d2"></div>
+      </div>
+      <div id="core-label">At your service</div>
+      <div class="stats">
+        <div><b id="st-notes">—</b><span>Notes</span></div>
+        <div><b id="st-inbox">—</b><span>The Post</span></div>
+        <div><b id="st-tasks">—</b><span>Pending</span></div>
+        <div><b id="st-daily">—</b><span>Today's Page</span></div>
+      </div>
+    </div>
+
+    <div class="panel console-panel">
+      <div class="panel-head">
+        <span>The Study</span>
+        <span class="head-actions">
+          <select id="voice-select" class="mini" title="JARVIS voice"></select>
+          <button id="fx-toggle" class="mini" title="AI voice filter">Acoustics: on</button>
+          <button id="voice-toggle" class="mini" title="Spoken replies">Voice: on</button>
+          <button id="wake-toggle" class="mini" title="Always listen for “Jarvis…” (uses your browser's speech recognition)">Wake word: off</button>
+          <button id="undo" class="mini" hidden title="Undo the files changed by the last AI run">Undo</button>
+          <button id="new-session" class="mini" title="Start a fresh conversation">New Conversation</button>
+        </span>
+      </div>
+      <div id="console" class="console"></div>
+      <div id="attachment" hidden></div>
+      <input type="file" id="doc-input" accept=".docx,.doc,.rtf,.odt,.txt,.md,.html,.htm,.pdf" hidden>
+      <div id="drop-hint">Drop the document here, sir</div>
+      <form id="cmd-form" autocomplete="off">
+        <div class="provider-switch" role="tablist">
+          <button type="button" data-p="auto" class="auto-btn" title="JARVIS picks the best engine, the swarm, or the coding workspace for each request">✦ Auto</button>
+          <button type="button" data-p="claude">Claude</button>
+          <button type="button" data-p="codex">Codex</button>
+          <button type="button" data-p="gemini">Gemini</button>
+          <button type="button" data-p="grok">Grok</button>
+          <button type="button" data-p="swarm" class="swarm-btn" title="Ask every AI at once, then merge their answers (read-only)">⚜ Council</button>
+          <button type="button" data-p="team" class="swarm-btn" title="Every AI builds the app together: plan, build, review, fix">⚒ Team</button>
+        </div>
+        <input id="cmd" placeholder="How may I be of service, sir?  (⌘K)" />
+        <button type="button" id="mic" title="Speak (click the core too)">
+          <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12h-2Z"/></svg>
+        </button>
+        <button type="submit" id="send">Proceed</button>
+        <button type="button" id="stop" class="danger" hidden>Belay</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- RIGHT: vault + capture -->
+  <section class="panel right">
+    <div class="panel-head"><span>The Library</span><em id="note-count">0</em></div>
+    <input id="search" class="search" placeholder="Search the library…" autocomplete="off">
+    <ul id="notes" class="list notes"></ul>
+
+    <div class="panel-head"><span>State of the Estate</span><em id="health-note">—</em></div>
+    <div class="health">
+      <button data-h="inbox" title="Notes waiting in the inbox"><b id="h-inbox">—</b><span>Post</span><i><s id="hb-inbox"></s></i></button>
+      <button data-h="orphans" title="Notes with no links in or out — click to list"><b id="h-orphans">—</b><span>Unlinked</span><i><s id="hb-orphans"></s></i></button>
+      <button data-h="overdue" title="Tasks overdue or due today — click to list"><b id="h-overdue">—</b><span>Due</span><i><s id="hb-overdue"></s></i></button>
+      <button data-h="streak" title="Days in a row with a daily note"><b id="h-streak">—</b><span>Streak</span><i><s id="hb-streak"></s></i></button>
+    </div>
+
+    <div class="panel-head"><span>Memorandum</span><em>to the inbox</em></div>
+    <form id="capture-form" autocomplete="off">
+      <textarea id="capture-text" rows="3" placeholder="A thought, an idea, a link, sir…"></textarea>
+      <div class="capture-row">
+        <select id="capture-tag">
+          <option value="idea">#idea</option><option value="todo">#todo</option>
+          <option value="reference">#reference</option><option value="source">#source</option>
+          <option value="person">#person</option><option value="project">#project</option>
+        </select>
+        <button type="submit">Note It</button>
+        <button type="button" id="capture-ai" title="Let Claude file it with links (/capture)">File It Properly</button>
+      </div>
+    </form>
+  </section>
+</main>
+
+<!-- Note viewer -->
+<div id="viewer" hidden>
+  <div class="viewer-card panel">
+    <div class="panel-head">
+      <span id="viewer-title">NOTE</span>
+      <span class="head-actions">
+        <button class="mini" id="viewer-ask">Ask Jarvis</button>
+        <button class="mini" id="viewer-obsidian">Open in Obsidian</button>
+        <button class="mini" id="viewer-close">Close</button>
+      </span>
+    </div>
+    <div id="viewer-path" class="viewer-path"></div>
+    <article id="viewer-body" class="md"></article>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

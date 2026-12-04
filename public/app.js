@@ -1,0 +1,1221 @@
+/* J.A.R.V.I.S. HUD client */
+(() => {
+  'use strict';
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem('jarvis.' + k); return v === null ? d : JSON.parse(v); } catch (_) { return d; } },
+    set(k, v) { try { localStorage.setItem('jarvis.' + k, JSON.stringify(v)); } catch (_) {} },
+  };
+
+  const state = {
+    status: null,
+    provider: store.get('provider', 'auto'),
+    lastRoute: null,
+    sessions: store.get('sessions', { claude: null, codex: null }),
+    voice: store.get('voice', true),
+    voiceId: store.get('voiceId', null),
+    fx: store.get('fx', true),
+    busy: false,
+    abort: null,
+    notes: [],
+    tasks: [],
+    taskFilter: 'open',
+    wake: store.get('wake', false),
+    convo: false, // debrief-style back-and-forth: reopen the mic after each spoken question
+    health: null,
+  };
+
+  // ------------------------------------------------------------ api
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1', ...(opts.headers || {}) },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    return data;
+  }
+  const post = (path, body) => api(path, { method: 'POST', body });
+
+  // ------------------------------------------------------------ utils
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function toast(msg, bad = false) {
+    const t = $('#toast');
+    t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
+    clearTimeout(toast.t); toast.t = setTimeout(() => (t.className = ''), 2600);
+  }
+  function ago(ms) {
+    const s = (Date.now() - ms) / 1000;
+    if (s < 60) return 'just now';
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+    return `${Math.floor(s / 86400)}d ago`;
+  }
+
+  // Small, safe markdown renderer (escape first, then format).
+  function md(src) {
+    let text = String(src || '');
+    let front = '';
+    const fm = text.match(/^---\n([\s\S]*?)\n---\n?/);
+    if (fm) { front = `<div class="fm">${esc(fm[1])}</div>`; text = text.slice(fm[0].length); }
+    const blocks = [];
+    text = text.replace(/```(\w*)\n([\s\S]*?)```/g, (_, l, code) => { blocks.push(`<pre><code>${esc(code)}</code></pre>`); return `\u0000${blocks.length - 1}\u0000`; });
+    const inline = (s) => esc(s)
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
+      .replace(/\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g, (_, t, a) => `<span class="wl" data-note="${t.trim()}">${a || t}</span>`)
+      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    const out = [];
+    let list = null;
+    const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+    for (const raw of text.split('\n')) {
+      const line = raw.replace(/\s+$/, '');
+      let m;
+      if (/^\u0000\d+\u0000$/.test(line)) { closeList(); out.push(blocks[+line.slice(1, -1)]); continue; }
+      if ((m = line.match(/^(#{1,4})\s+(.*)/))) { closeList(); out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`); continue; }
+      if ((m = line.match(/^\s*[-*+] \[( |x|X)\] (.*)/))) {
+        if (list !== 'ul') { closeList(); out.push('<ul>'); list = 'ul'; }
+        out.push(`<li class="task">${m[1] === ' ' ? '☐' : '☑'} ${inline(m[2])}</li>`); continue;
+      }
+      if ((m = line.match(/^\s*[-*+] (.*)/))) { if (list !== 'ul') { closeList(); out.push('<ul>'); list = 'ul'; } out.push(`<li>${inline(m[1])}</li>`); continue; }
+      if ((m = line.match(/^\s*\d+[.)] (.*)/))) { if (list !== 'ol') { closeList(); out.push('<ol>'); list = 'ol'; } out.push(`<li>${inline(m[1])}</li>`); continue; }
+      if (/^\s*(---|\*\*\*)\s*$/.test(line)) { closeList(); out.push('<hr>'); continue; }
+      if ((m = line.match(/^>\s?(.*)/))) { closeList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
+      if (!line.trim()) { closeList(); continue; }
+      closeList(); out.push(`<p>${inline(line)}</p>`);
+    }
+    closeList();
+    return front + out.join('');
+  }
+  const plain = (s) => String(s)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, a, b) => b || a)
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/(?:[\w-]+\/)+([^\/\n]+?)\.md\b/g, '$1').replace(/[#*_`>|]/g, '').replace(/^\s*[-+] (\[.\] )?/gm, '').replace(/^\s*\d+[.)] /gm, '')
+    .replace(/([^.!?:;,\s])[ \t]*\n+/g, '$1. ')
+    .replace(/\s+/g, ' ').trim();
+
+  // ------------------------------------------------------------ core visuals
+  function buildCore() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const ticks = $('#ticks');
+    for (let i = 0; i < 90; i++) {
+      const a = (i / 90) * Math.PI * 2;
+      const long = i % 10 === 0;
+      const r1 = 144, r2 = long ? 130 : 137;
+      const l = document.createElementNS(ns, 'line');
+      l.setAttribute('x1', 160 + Math.cos(a) * r1); l.setAttribute('y1', 160 + Math.sin(a) * r1);
+      l.setAttribute('x2', 160 + Math.cos(a) * r2); l.setAttribute('y2', 160 + Math.sin(a) * r2);
+      if (long) l.setAttribute('class', 'long');
+      ticks.appendChild(l);
+    }
+    const seg = $('#segments');
+    const n = 12, rO = 104, rI = 88;
+    for (let i = 0; i < n; i++) {
+      const a0 = (i / n) * Math.PI * 2 + 0.06, a1 = ((i + 1) / n) * Math.PI * 2 - 0.06;
+      const p = (r, a) => `${160 + Math.cos(a) * r} ${160 + Math.sin(a) * r}`;
+      const d = `M${p(rO, a0)} A${rO} ${rO} 0 0 1 ${p(rO, a1)} L${p(rI, a1)} A${rI} ${rI} 0 0 0 ${p(rI, a0)} Z`;
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', d);
+      if (i % 3 === 0) path.style.fill = 'rgba(var(--accent-rgb), .12)';
+      seg.appendChild(path);
+    }
+  }
+  function setCore(mode, label) {
+    const core = $('#core');
+    core.className = 'core ' + mode;
+    $('#core-label').textContent = label || { idle: 'At your service', thinking: 'Considering…', speaking: 'Speaking', listening: 'Listening, sir', error: 'A slight difficulty' }[mode];
+  }
+
+  function particles() {
+    const c = $('#particles'), ctx = c.getContext('2d');
+    let w, h, pts;
+    const resize = () => {
+      w = c.width = innerWidth * devicePixelRatio; h = c.height = innerHeight * devicePixelRatio;
+      // slow motes of dust drifting through lamplight
+      pts = Array.from({ length: 34 }, () => ({ x: Math.random() * w, y: Math.random() * h, v: (Math.random() * 0.12 + 0.02) * devicePixelRatio, r: Math.random() * 1.1 + 0.3 }));
+    };
+    resize(); addEventListener('resize', resize);
+    (function tick() {
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--dust').trim() || 'rgba(232,199,122,.45)';
+      for (const p of pts) {
+        p.y -= p.v; if (p.y < 0) { p.y = h; p.x = Math.random() * w; }
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r * devicePixelRatio, 0, 7); ctx.fill();
+      }
+      requestAnimationFrame(tick);
+    })();
+  }
+
+  // ------------------------------------------------------------ clock & greeting
+  function clock() {
+    const now = new Date();
+    $('#time').textContent = now.toLocaleTimeString('en-GB');
+    $('#date').textContent = now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    // the pocket watch keeps real time
+    const h = now.getHours() % 12, m = now.getMinutes(), sec = now.getSeconds();
+    const turn = (id, deg) => { const el = document.getElementById(id); if (el) el.style.transform = `rotate(${deg}deg)`; };
+    turn('hand-h', h * 30 + m * 0.5); turn('hand-m', m * 6 + sec * 0.1); turn('hand-s', sec * 6);
+  }
+  function greetingText() {
+    const h = new Date().getHours();
+    const part = h < 5 ? 'Working late' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+    return `${part}, ${state.status ? state.status.user : 'sir'}.`;
+  }
+
+  // ------------------------------------------------------------ status
+  async function loadStatus() {
+    try {
+      const s = await api('/api/status');
+      state.status = s;
+      const pill = (id, on, label) => { const el = $(id); el.className = 'pill ' + (on ? 'on' : 'off'); $('b', el).textContent = label; };
+      pill('#pill-vault', s.vaultOk, s.vaultOk ? s.vaultName.slice(0, 18) : 'missing');
+      pill('#pill-claude', s.claude.available, s.claude.available ? 'ready' : 'absent');
+      pill('#pill-codex', s.codex.available, s.codex.available ? 'ready' : 'absent');
+      pill('#pill-gemini', s.gemini?.available, s.gemini?.available ? 'ready' : 'absent');
+      pill('#pill-grok', s.grok?.available, s.grok?.available ? 'ready' : 'absent');
+      $('#pill-claude').title = s.claude.version || 'Claude Code CLI not found';
+      $('#pill-codex').title = s.codex.version || 'Codex CLI not found';
+      $('#pill-gemini').title = s.gemini?.version || 'Gemini CLI not found';
+      $('#pill-grok').title = s.grok?.version || 'Grok CLI not found';
+      if (s.stats) {
+        $('#st-notes').textContent = s.stats.notes;
+        $('#st-inbox').textContent = s.stats.inbox;
+        $('#st-tasks').textContent = s.stats.openTasks;
+        $('#st-daily').textContent = s.stats.dailyNote ? '✓' : '—';
+        $('#st-daily').parentElement.style.cursor = s.stats.dailyNote ? 'pointer' : 'default';
+      }
+      return s;
+    } catch (e) {
+      toast('Server unreachable', true);
+      return null;
+    }
+  }
+
+  // ------------------------------------------------------------ tasks
+  async function loadTasks() {
+    try { state.tasks = await api('/api/tasks'); } catch (_) { state.tasks = []; }
+    renderTasks();
+  }
+  function renderTasks() {
+    let list = state.tasks;
+    if (state.taskFilter === 'open') list = list.filter((t) => !t.done);
+    else if (state.taskFilter === 'done') list = list.filter((t) => t.done);
+    else if (state.taskFilter === 'todo') list = list.filter((t) => /to-?do/i.test(t.note));
+    $('#task-count').textContent = state.tasks.filter((t) => !t.done).length + ' pending';
+    const ul = $('#tasks');
+    ul.innerHTML = list.length ? '' : `<li class="empty">${state.taskFilter === 'done' ? 'Nothing completed yet.' : 'Nothing pending. A rare luxury, sir.'}</li>`;
+    for (const t of list.slice(0, 120)) {
+      const li = document.createElement('li');
+      if (t.done) li.classList.add('done');
+      li.innerHTML = `<span class="check">${t.done ? '✓' : ''}</span><span><span class="t-text">${esc(t.text)}</span><span class="t-meta">${esc(t.note)}${t.section && t.section !== t.note ? ' · ' + esc(t.section) : ''}</span></span>`;
+      li.title = 'Click to toggle · Alt-click to open note';
+      li.addEventListener('click', async (e) => {
+        if (e.altKey) return openNote(t.path);
+        try {
+          await post('/api/tasks/toggle', { path: t.path, line: t.line, text: t.text });
+          t.done = !t.done; renderTasks();
+          if (t.done) toast('Attended to, sir.');
+          loadStatus();
+        } catch (err) { toast(err.message, true); loadTasks(); }
+      });
+      ul.appendChild(li);
+    }
+  }
+
+  // ------------------------------------------------------------ notes
+  async function loadNotes() {
+    try { state.notes = await api('/api/notes'); } catch (_) { state.notes = []; }
+    $('#note-count').textContent = state.notes.length + ' volumes';
+    if (!$('#search').value.trim()) renderNotes(state.notes.slice(0, 40));
+  }
+  function renderNotes(list, q) {
+    const ul = $('#notes');
+    ul.innerHTML = list.length ? '' : '<li class="empty">No matching notes.</li>';
+    for (const n of list) {
+      const li = document.createElement('li');
+      let snip = '';
+      if (n.snippet) {
+        snip = esc(n.snippet);
+        if (q) for (const t of q.split(/\s+/).filter(Boolean)) snip = snip.replace(new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'ig'), (m) => `<mark>${m}</mark>`);
+        snip = `<span class="n-snip">…${snip}…</span>`;
+      }
+      li.innerHTML = `<span class="n-name">${esc(n.name)}</span><span class="n-meta">${esc(n.folder)} · ${ago(n.mtime)}</span>${snip}`;
+      li.addEventListener('click', () => openNote(n.path));
+      ul.appendChild(li);
+    }
+  }
+  let searchT;
+  $('#search').addEventListener('input', (e) => {
+    clearTimeout(searchT);
+    const q = e.target.value.trim();
+    searchT = setTimeout(async () => {
+      if (!q) return renderNotes(state.notes.slice(0, 40));
+      try { renderNotes(await api('/api/search?q=' + encodeURIComponent(q)), q); } catch (_) {}
+    }, 220);
+  });
+
+  let viewing = null;
+  async function openNote(path) {
+    try {
+      const n = await api('/api/note?path=' + encodeURIComponent(path));
+      viewing = n.path;
+      $('#viewer-title').textContent = n.path.split('/').pop().replace(/\.md$/i, '');
+      $('#viewer-path').textContent = n.path;
+      $('#viewer-body').innerHTML = md(n.content);
+      $('#viewer').hidden = false;
+    } catch (e) { toast(e.message, true); }
+  }
+  function openByName(name) {
+    const n = state.notes.find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (n) openNote(n.path); else toast(`No note named “${name}” yet`, true);
+  }
+  $('#viewer-close').onclick = () => ($('#viewer').hidden = true);
+  $('#viewer').addEventListener('click', (e) => { if (e.target.id === 'viewer') $('#viewer').hidden = true; });
+  $('#viewer-ask').onclick = () => {
+    $('#viewer').hidden = true;
+    $('#cmd').value = `About [[${viewing.split('/').pop().replace(/\.md$/i, '')}]] (${viewing}): `;
+    $('#cmd').focus();
+  };
+  $('#viewer-obsidian').onclick = () => {
+    if (!state.status || !viewing) return;
+    location.href = `obsidian://open?vault=${encodeURIComponent(state.status.vaultName)}&file=${encodeURIComponent(viewing.replace(/\.md$/i, ''))}`;
+  };
+  document.addEventListener('click', (e) => {
+    const wl = e.target.closest('.wl');
+    if (wl) openByName(wl.dataset.note);
+  });
+  $('#st-daily').parentElement.addEventListener('click', () => { if (state.status?.stats?.dailyNote) openNote(state.status.stats.dailyNote); });
+
+  // ------------------------------------------------------------ forms
+  $('#task-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const v = $('#task-input').value.trim();
+    if (!v) return;
+    try { await post('/api/tasks/add', { text: v }); $('#task-input').value = ''; toast('Added to the list, sir.'); loadTasks(); loadStatus(); }
+    catch (err) { toast(err.message, true); }
+  });
+  $$('.task-filter button').forEach((b) => b.addEventListener('click', () => {
+    $$('.task-filter button').forEach((x) => x.classList.toggle('active', x === b));
+    state.taskFilter = b.dataset.filter; renderTasks();
+  }));
+  $('#capture-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = $('#capture-text').value.trim();
+    if (!text) return;
+    try {
+      const r = await post('/api/capture', { text, tag: $('#capture-tag').value });
+      $('#capture-text').value = ''; toast('Noted: ' + r.path.split('/').pop().replace(/\.md$/i, ''));
+      loadNotes(); loadStatus();
+    } catch (err) { toast(err.message, true); }
+  });
+  $('#capture-ai').addEventListener('click', () => {
+    const text = $('#capture-text').value.trim();
+    if (!text) return toast('Write something to capture first', true);
+    $('#capture-text').value = '';
+    run(`/capture ${text}`, { provider: 'claude', fresh: true, label: 'FILE WITH AI' });
+  });
+  $$('.protocols button').forEach((b) => b.addEventListener('click', () => {
+    const label = $('span:last-child', b).textContent;
+    if (b.dataset.special) return runSpecial(b.dataset.special, label);
+    run(b.dataset.cmd || b.dataset.prompt, { provider: 'claude', fresh: !!b.dataset.cmd, label });
+  }));
+
+  // Briefing / debrief / music prompts come from the server so they use config.json paths.
+  async function runSpecial(kind, label) {
+    if (kind === 'review') { $('#doc-input').click(); return; }
+    if (kind === 'workshop') return showWorkshop();
+    let prompts;
+    try { prompts = await api('/api/prompts'); } catch (e) { return toast(e.message, true); }
+    if (kind === 'briefing') {
+      post('/api/briefing/done', {}).catch(() => {});
+      return run(prompts.briefing, { provider: 'claude', fresh: true, label: label || 'MORNING BRIEF', show: 'Morning briefing, please.' });
+    }
+    if (kind === 'debrief') {
+      state.convo = true;
+      return run(prompts.debrief, { provider: 'claude', label: label || 'DEBRIEF', show: 'Let’s do my end-of-day debrief.' });
+    }
+    if (kind === 'music') return run(prompts.music, { provider: 'claude', fresh: true, label: label || 'FOCUS MUSIC', show: 'Play some focus music.' });
+  }
+
+  // ------------------------------------------------------------ provider + session
+  function setProvider(p) {
+    state.provider = p; store.set('provider', p);
+    $$('.provider-switch button').forEach((b) => b.classList.toggle('active', b.dataset.p === p));
+  }
+  $$('.provider-switch button').forEach((b) => b.addEventListener('click', () => setProvider(b.dataset.p)));
+  $('#new-session').addEventListener('click', () => {
+    state.sessions = {}; store.set('sessions', state.sessions);
+    state.convo = false;
+    $('#console').innerHTML = '';
+    sys('A fresh page, sir. I have set the previous conversation aside; your notes are untouched.');
+  });
+  function setVoiceBtn() { $('#voice-toggle').textContent = 'Voice: ' + (state.voice ? 'on' : 'off'); $('#voice-toggle').classList.toggle('active', state.voice); }
+  $('#voice-toggle').addEventListener('click', () => {
+    state.voice = !state.voice; store.set('voice', state.voice); setVoiceBtn();
+    if (state.voice) speak('Voice systems online.'); else stopSpeaking();
+  });
+
+  // ------------------------------------------------------------ console
+  const con = $('#console');
+  const scroll = () => { con.scrollTop = con.scrollHeight; };
+  function addMsg(cls, who, html) {
+    const d = document.createElement('div');
+    d.className = 'msg ' + cls;
+    d.innerHTML = (who ? `<div class="who">${who}</div>` : '') + `<div class="body">${html}</div>`;
+    con.appendChild(d); scroll();
+    return d;
+  }
+  const sys = (t) => addMsg('sys', '', esc(t));
+
+  // ------------------------------------------------------------ run an agent turn
+  async function run(message, { provider = state.provider, fresh = false, label = '', show = '', workspace = 'vault', routed = null } = {}) {
+    message = String(message || '').trim();
+    if (!message || state.busy) { if (state.busy) toast('Still working on the last request', true); return; }
+    if (provider === 'swarm') return runSwarm(message, { label, show });
+    if (provider === 'team') return runTeam(message, { label, show });
+    if (provider === 'auto') {
+      // JARVIS picks the engine (or the swarm) and whether this is a coding job.
+      state.busy = true; setCore('thinking', 'Choosing the right mind…');
+      let r;
+      try { r = await post('/api/route', { message, last: state.lastRoute }); }
+      catch (e) { state.busy = false; setCore('idle'); addMsg('err', '', esc(e.message)); return; }
+      state.busy = false;
+      state.lastRoute = { engine: r.mode === 'swarm' ? 'swarm' : r.engine, workspace: r.workspace, message };
+      if (r.mode === 'swarm') return runSwarm(message, { label: label || 'AUTO', show, reason: r.reason });
+      if (r.mode === 'team') return runTeam(message, { label: label || 'AUTO', show, reason: r.reason });
+      return run(message, { provider: r.engine, workspace: r.workspace, fresh, label, show, routed: r });
+    }
+    const sessKey = workspace === 'code' ? provider + ':code' : provider;
+    const runStart = Date.now();
+    if (!state.status?.[provider]?.available) {
+      const how = {
+        grok: 'GROK CLI is offline. Run `grok login` once in Terminal (needs SuperGrok or X Premium+).',
+        gemini: 'GEMINI is offline. Run `agy` once in Terminal and sign in with Google (Antigravity CLI).',
+      }[provider] || `${provider.toUpperCase()} CLI is offline. Install it and sign in once in Terminal (see README).`;
+      addMsg('err', '', esc(how));
+      return;
+    }
+    stopSpeaking();
+    pauseWake();
+    state.busy = true;
+    $('#send').hidden = true; $('#stop').hidden = false;
+    setCore('thinking');
+    addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()}${label ? ' · ' + esc(label) : ''}`, esc(show || message));
+    const nice = provider.charAt(0).toUpperCase() + provider.slice(1);
+    const tag = (routed ? 'chose ' : 'via ') + nice + (workspace === 'code' ? ', in the workshop' : '');
+    const box = addMsg('ai', `J.A.R.V.I.S. <span class="tag">— ${tag}</span>`, '<div class="tools"></div><div class="md cursor"><span class="thinking-dots">thinking</span></div>');
+    const toolsEl = $('.tools', box), out = $('.md', box);
+    if (routed) toolsEl.innerHTML = `<div class="tool route"><b>Why</b>${esc(routed.reason || '')}${workspace === 'code' ? ' · working in the workshop' : ''}</div>`;
+    let text = '', finalText = '', sawText = false, hadError = false, newParagraph = false;
+    const render = () => { out.innerHTML = md(text) || '<span class="thinking-dots">working</span>'; scroll(); };
+
+    const ctrl = new AbortController();
+    state.abort = ctrl;
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
+        body: JSON.stringify({ provider, message, workspace, label: label || show || message, sessionId: fresh ? null : state.sessions[sessKey] }),
+      });
+      if (!res.ok || !res.body) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          const ev = (chunk.match(/^event: (.*)$/m) || [])[1];
+          const dataLine = (chunk.match(/^data: (.*)$/m) || [])[1];
+          if (!ev || !dataLine) continue;
+          let data; try { data = JSON.parse(dataLine); } catch (_) { continue; }
+          handle(ev, data);
+        }
+      }
+    } catch (e) {
+      if (e.name === 'AbortError') { sys('Request aborted.'); }
+      else { hadError = true; addMsg('err', '', esc(e.message)); }
+    }
+
+    function handle(ev, d) {
+      if (ev === 'session' && d.sessionId && !fresh) {
+        state.sessions[sessKey] = d.sessionId; store.set('sessions', state.sessions);
+      } else if (ev === 'text') {
+        if (newParagraph && text && !text.endsWith('\n\n')) text += '\n\n';
+        newParagraph = false;
+        text += d.text; sawText = true; render();
+      } else if (ev === 'tool') {
+        const t = document.createElement('div');
+        t.className = 'tool';
+        t.innerHTML = `<b>▸ ${esc(String(d.name).toUpperCase())}</b>${esc(d.detail || '')}`;
+        toolsEl.appendChild(t); newParagraph = true; scroll();
+      } else if (ev === 'turn') {
+        newParagraph = true;
+      } else if (ev === 'result') {
+        if (d.text && !sawText) { text = d.text; render(); }
+        finalText = text;
+        if (d.isError) { hadError = true; }
+        if (d.denied && d.denied.length) addMsg('sys', '', 'Blocked for safety (not pre-approved): ' + esc([...new Set(d.denied)].join(', ')) + '. Add it to claudeExtraTools in config.json if you trust it.');
+      } else if (ev === 'changes') {
+        const c = document.createElement('div');
+        c.className = 'changes';
+        c.innerHTML = `✎ ${d.count} file${d.count === 1 ? '' : 's'} changed: ${esc(d.files.slice(0, 4).map((f) => f.path.split('/').pop().replace(/\.md$/i, '')).join(', '))}${d.count > 4 ? '…' : ''}<button class="mini">Undo</button>`;
+        $('button', c).onclick = undoLast;
+        box.appendChild(c); scroll();
+      } else if (ev === 'error') {
+        hadError = true; addMsg('err', '', esc(d.message));
+      }
+    }
+
+    out.classList.remove('cursor');
+    if (!text) out.innerHTML = hadError ? '' : '<span class="thinking-dots" style="animation:none">Done.</span>';
+    state.busy = false; state.abort = null;
+    $('#send').hidden = false; $('#stop').hidden = true;
+    setCore(hadError ? 'error' : 'idle');
+    const reply = finalText || text;
+    if (hadError) { state.convo = false; setTimeout(() => setCore('idle'), 2500); resumeWake(); }
+    else {
+      // In a debrief, keep the conversation going hands-free while JARVIS is asking questions.
+      const asking = state.convo && /\?\s*$/.test(plain(reply));
+      if (state.convo && !asking) state.convo = false;
+      (reply ? speak(reply) : Promise.resolve()).then(() => {
+        if (asking && state.convo && !state.busy && !listening) toggleMic(); else resumeWake();
+      });
+      if (workspace === 'code') offerWorkshop(runStart);
+    }
+    loadTasks(); loadNotes(); loadStatus(); loadHealth(); loadHistory();
+  }
+
+  // ------------------------------------------------------------ team build: every AI builds together
+  const ROLE_ICON = { Architect: '✎', Builder: '⚒', Reviewer: '⌕', Lead: '✓' };
+  async function runTeam(message, { label = '', show = '', reason = '' } = {}) {
+    stopSpeaking(); pauseWake();
+    state.busy = true;
+    $('#send').hidden = true; $('#stop').hidden = false;
+    setCore('thinking', 'The team assembles…');
+    addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()} · TEAM${label ? ' · ' + esc(label) : ''}`, esc(show || message));
+    const box = addMsg('ai team', 'J.A.R.V.I.S. <span class="tag">— the whole staff at work</span>', `${reason ? `<div class="tool route"><b>Why</b>${esc(reason)}</div>` : ''}<div class="team-stages"></div><div class="swarm-final"><div class="who">The Result</div><div class="md cursor"><span class="thinking-dots">the architect is drawing up plans</span></div></div>`);
+    const list = $('.team-stages', box), finalEl = $('.swarm-final .md', box);
+    const cards = {};
+    let result = null, hadError = false;
+    const ctrl = new AbortController();
+    state.abort = ctrl;
+    try {
+      const res = await fetch('/api/team', { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' }, body: JSON.stringify({ message }) });
+      if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          const ev = (chunk.match(/^event: (.*)$/m) || [])[1];
+          const line = (chunk.match(/^data: (.*)$/m) || [])[1];
+          if (!ev || !line) continue;
+          let d; try { d = JSON.parse(line); } catch (_) { continue; }
+          if (ev === 'team') {
+            for (const st of d.stages) {
+              const c = document.createElement('div');
+              c.className = 'agent-card stage waiting';
+              c.innerHTML = `<div class="a-head"><i></i><b>${ROLE_ICON[st.role] || '•'} ${esc(st.role)}</b><span class="who-eng">${esc(st.agent.charAt(0).toUpperCase() + st.agent.slice(1))}</span><em>waiting</em></div><div class="a-tools"></div><div class="a-body md"></div>`;
+              c.text = ''; cards[st.id] = c; list.appendChild(c);
+            }
+          } else if (ev === 'stage') {
+            const c = cards[d.id]; if (!c) continue;
+            c.classList.remove('waiting', 'working'); c.classList.add(d.state === 'working' ? 'working' : d.state === 'done' ? 'ok' : 'failed');
+            $('em', c).textContent = { working: 'at work', done: 'done', failed: 'no answer' }[d.state] || d.state;
+            const role = $('b', c).textContent.slice(2);
+            if (d.state === 'working') setCore('thinking', { Architect: 'Drawing up plans…', Builder: 'Building…', Reviewer: 'Under review…', Lead: 'Final touches…' }[role] || 'Working…');
+            if (d.state === 'failed' && d.error && !c.text) $('.a-body', c).innerHTML = `<p class="a-err">${esc(String(d.error).slice(0, 200))}</p>`;
+          } else if (ev === 'stage-ev') {
+            const c = cards[d.id]; if (!c) continue;
+            if (d.ev === 'text') { c.text += d.text; $('.a-body', c).innerHTML = md(c.text.length > 1400 ? '…' + c.text.slice(-1400) : c.text); }
+            else if (d.ev === 'tool') { const t = document.createElement('div'); t.className = 'tool'; t.innerHTML = `<b>▸ ${esc(String(d.name).toUpperCase())}</b>${esc(d.detail || '')}`; const tl = $('.a-tools', c); tl.appendChild(t); while (tl.children.length > 4) tl.firstChild.remove(); }
+            else if (d.ev === 'error') $('.a-body', c).insertAdjacentHTML('beforeend', `<p class="a-err">${esc(d.message)}</p>`);
+            scroll();
+          } else if (ev === 'project') {
+            finalEl.innerHTML = `<span class="thinking-dots">building “${esc(d.name)}”</span>`;
+          } else if (ev === 'team-done') {
+            result = d;
+            if (d.ok) finalEl.innerHTML = md(`**${d.project}**, built by the team in ${d.minutes} minute${d.minutes === 1 ? '' : 's'}.\n\n${d.summary}`);
+            else { hadError = true; finalEl.innerHTML = `<p class="a-err">${esc(d.error || 'The team could not finish.')}</p>`; }
+            scroll();
+          }
+        }
+      }
+    } catch (e) {
+      if (e.name === 'AbortError') sys('Team build stopped.');
+      else { hadError = true; addMsg('err', '', esc(e.message)); }
+    }
+    finalEl.classList.remove('cursor');
+    state.busy = false; state.abort = null;
+    $('#send').hidden = false; $('#stop').hidden = true;
+    setCore(hadError ? 'error' : 'idle');
+    if (hadError) setTimeout(() => setCore('idle'), 2500);
+    if (result && result.ok) {
+      const proj = { name: result.project, web: result.web };
+      state.lastProject = proj; workshopCard(proj);
+      speak(`The team has finished ${result.project}, sir. It is ready to try, package or publish.`).then(resumeWake);
+    } else resumeWake();
+  }
+
+  // ------------------------------------------------------------ the workshop: try, package, share
+  async function offerWorkshop(since) {
+    let list;
+    try { list = await api('/api/projects'); } catch (_) { return; }
+    const proj = list.find((p) => p.modified >= since - 5000);
+    if (proj) { state.lastProject = proj; workshopCard(proj); }
+  }
+  function workshopCard(proj) {
+    const port = state.status?.previewPort || 7778;
+    const d = addMsg('sys workshop', '', `<b class="ws-name">${esc(proj.name)}</b>
+      ${proj.web ? `<a class="mini" href="http://localhost:${port}/p/${encodeURIComponent(proj.name)}/" target="_blank" rel="noopener">▶ Try it</a>` : ''}
+      ${proj.web ? '<button class="mini" data-act="single" title="One .html file anyone can open">⤓ Single file</button>' : ''}
+      <button class="mini" data-act="zip" title="Clean .zip without dependencies or secrets">⤓ Package for sharing</button>
+      <button class="mini" data-act="finder">Show in Finder</button>
+      <button class="mini" data-act="publish" title="Public GitHub repository${proj.web ? ' plus a web link (GitHub Pages)' : ''}">🌐 Publish link</button>`);
+    $$('button', d).forEach((b) => b.onclick = () => {
+      if (b.dataset.act === 'finder') return post('/api/reveal', { name: proj.name }).catch((e) => toast(e.message, true));
+      if (b.dataset.act === 'publish') return publishProj(proj, b);
+      shareProj(proj, b.dataset.act === 'single');
+    });
+  }
+  async function publishProj(proj, btn) {
+    if (!confirm(`Publish “${proj.name}” publicly on GitHub?\n\nAnyone with the link will be able to see its code${proj.web ? ' and use the app' : ''}. You can delete the repository on github.com at any time.`)) return;
+    btn.disabled = true; btn.textContent = 'Publishing…';
+    try {
+      const r = await post('/api/publish', { name: proj.name });
+      const link = r.pages || r.repo;
+      const d = addMsg('sys', '', `Published, sir. ${r.pages ? `Share this link: <a href="${esc(r.pages)}" target="_blank" rel="noopener">${esc(r.pages)}</a> (GitHub takes a minute or two to switch it on the first time). ` : ''}Code: <a href="${esc(r.repo)}" target="_blank" rel="noopener">${esc(r.repo)}</a> <button class="mini">Copy link</button>`);
+      $('button', d).onclick = () => navigator.clipboard.writeText(link).then(() => toast('Link copied, sir.'));
+      btn.textContent = '🌐 Published';
+      speak('Published, sir. The link is ready to share.');
+    } catch (e) { btn.disabled = false; btn.textContent = '🌐 Publish link'; toast(e.message, true); }
+  }
+  async function shareProj(proj, single = false) {
+    try {
+      const r = await post('/api/share', { name: proj.name, single });
+      const a = document.createElement('a'); a.href = r.url; a.download = r.fileName; document.body.appendChild(a); a.click(); a.remove();
+      const d = addMsg('sys', '', `Packed and ready to send: <b>${esc(r.fileName)}</b>${r.size ? ` (${Math.max(1, Math.round(r.size / 1024))} KB)` : ''}, now in your downloads and in <i>JARVIS-Code/_shared</i>. ${single ? 'Anyone can open it in a browser.' : 'Dependencies and secrets are left out; the README explains how to run it.'} <button class="mini">Show in Finder</button>`);
+      $('button', d).onclick = () => post('/api/reveal', { file: r.fileName }).catch((e) => toast(e.message, true));
+      toast('Packed for sharing, sir.');
+    } catch (e) { toast(e.message, true); }
+  }
+  async function showWorkshop() {
+    let list;
+    try { list = await api('/api/projects'); } catch (e) { return toast(e.message, true); }
+    if (!list.length) return sys('The workshop is empty, sir. Ask me to build something: a game, a tool, a website…');
+    sys(`The workshop holds ${list.length} project${list.length === 1 ? '' : 's'}:`);
+    list.slice(0, 8).forEach(workshopCard);
+  }
+
+  // ------------------------------------------------------------ swarm: every AI answers, Claude merges
+  async function runSwarm(message, { label = '', show = '', reason = '' } = {}) {
+    stopSpeaking(); pauseWake();
+    state.busy = true;
+    $('#send').hidden = true; $('#stop').hidden = false;
+    setCore('thinking', 'The council convenes…');
+    addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()} · COUNCIL${label ? ' · ' + esc(label) : ''}`, esc(show || message));
+    const box = addMsg('ai swarm', 'J.A.R.V.I.S. <span class="tag">— the council</span>', '<div class="swarm-grid"></div><div class="swarm-final"><div class="who">The Verdict</div><div class="md cursor"><span class="thinking-dots">the council deliberates</span></div></div>');
+    if (reason) $('.swarm-grid', box).insertAdjacentHTML('beforebegin', `<div class="tool route"><b>Why</b>${esc(reason)}</div>`);
+    const grid = $('.swarm-grid', box), finalEl = $('.swarm-final .md', box), finalWho = $('.swarm-final .who', box);
+    const cards = {};
+    let final = '', hadError = false;
+    const card = (agent) => cards[agent] || (cards[agent] = (() => {
+      const c = document.createElement('div');
+      c.className = 'agent-card working';
+      c.innerHTML = `<div class="a-head"><i></i><b>${esc(agent.toUpperCase())}</b><em>considering</em></div><div class="a-tools"></div><div class="a-body md"></div>`;
+      c.text = ''; grid.appendChild(c); return c;
+    })());
+    const ctrl = new AbortController();
+    state.abort = ctrl;
+    try {
+      const res = await fetch('/api/swarm', {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
+        body: JSON.stringify({ message }),
+      });
+      if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+      const reader = res.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          const ev = (chunk.match(/^event: (.*)$/m) || [])[1];
+          const line = (chunk.match(/^data: (.*)$/m) || [])[1];
+          if (!ev || !line) continue;
+          let d; try { d = JSON.parse(line); } catch (_) { continue; }
+          if (ev === 'swarm') { d.agents.forEach(card); finalWho.textContent = `The Verdict · weighed by ${d.judge.charAt(0).toUpperCase() + d.judge.slice(1)}`; }
+          else if (ev === 'agent') {
+            const c = card(d.agent);
+            if (d.ev === 'text') { c.text += d.text; $('.a-body', c).innerHTML = md(c.text); $('em', c).textContent = 'speaking'; }
+            else if (d.ev === 'tool') { const t = document.createElement('div'); t.className = 'tool'; t.innerHTML = `<b>▸ ${esc(String(d.name).toUpperCase())}</b>${esc(d.detail || '')}`; $('.a-tools', c).appendChild(t); }
+            else if (d.ev === 'error') { $('.a-body', c).innerHTML += `<p class="a-err">${esc(d.message)}</p>`; }
+            scroll();
+          } else if (ev === 'agent-done') {
+            const c = card(d.agent);
+            c.classList.remove('working'); c.classList.add(d.ok ? 'ok' : 'failed');
+            $('em', c).textContent = d.ok ? 'concluded' : 'absent';
+            if (!d.ok && d.error && !c.text) $('.a-body', c).innerHTML = `<p class="a-err">${esc(d.error.slice(0, 200))}</p>`;
+          } else if (ev === 'judge') { setCore('thinking', 'Weighing the counsel…'); finalEl.innerHTML = `<span class="thinking-dots">${esc(d.agent)} merging answers</span>`; }
+          else if (ev === 'final') {
+            if (d.ev === 'text') { final += d.text; finalEl.innerHTML = md(final); }
+            else if (d.ev === 'error') { hadError = true; finalEl.innerHTML = `<p class="a-err">${esc(d.message)}</p>`; }
+            scroll();
+          }
+        }
+      }
+    } catch (e) {
+      if (e.name === 'AbortError') sys('Swarm aborted.');
+      else { hadError = true; addMsg('err', '', esc(e.message)); }
+    }
+    finalEl.classList.remove('cursor');
+    state.busy = false; state.abort = null;
+    $('#send').hidden = false; $('#stop').hidden = true;
+    setCore(hadError ? 'error' : 'idle');
+    if (hadError) setTimeout(() => setCore('idle'), 2500);
+    (final ? speak(final) : Promise.resolve()).then(resumeWake);
+  }
+
+  // ------------------------------------------------------------ document review
+  // Pick or drop a .docx (or PDF, RTF, ODT, text). It waits above the input as an attachment;
+  // Proceed sends it for review with whatever you typed as the brief.
+  async function uploadDoc(file) {
+    if (!file) return;
+    if (file.size > 25 * 1024 * 1024) return toast('That file is over 25 MB, sir.', true);
+    toast('Receiving “' + file.name + '”…');
+    try {
+      const res = await fetch('/api/upload', { method: 'POST', headers: { 'X-Jarvis': '1', 'X-Filename': encodeURIComponent(file.name), 'Content-Type': 'application/octet-stream' }, body: file });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || res.statusText);
+      state.attachment = d;
+      const a = $('#attachment');
+      a.innerHTML = `<span class="att-ico">✒</span><b>${esc(d.name)}</b><em>${d.words ? d.words.toLocaleString('en-GB') + ' words · ' + d.paragraphs + ' paragraphs' : 'PDF, read by Claude'}</em><button type="button" class="mini" title="Remove">Remove</button>`;
+      a.hidden = false;
+      $('button', a).onclick = clearAttachment;
+      sys(`Received “${d.name}”. Add any brief, word limit, referencing style or focus in the box, then press Proceed, or simply press Proceed and I shall check everything.`);
+      $('#cmd').placeholder = 'Brief, word limit, referencing style… (optional)';
+      $('#cmd').focus();
+    } catch (e) { toast(e.message, true); }
+  }
+  function clearAttachment() {
+    state.attachment = null; $('#attachment').hidden = true; $('#attachment').innerHTML = '';
+    $('#cmd').placeholder = 'How may I be of service, sir?  (⌘K)';
+  }
+  async function reviewDoc(att, notes) {
+    const swarm = state.provider === 'swarm';
+    let r;
+    try { r = await post('/api/review', { id: att.id, notes, swarm }); } catch (e) { return toast(e.message, true); }
+    clearAttachment();
+    state.lastDoc = { id: att.id, name: att.name, pdf: !!r.pdf };
+    if (swarm && !r.pdf) await runSwarm(r.prompt, { label: r.label, show: r.show });
+    else {
+      let engine = state.provider === 'auto' || state.provider === 'swarm' ? 'claude' : state.provider;
+      if (r.pdf && engine !== 'claude') { engine = 'claude'; sys('PDFs are read by Claude, so I have handed this one to him.'); }
+      await run(r.prompt, { provider: engine, label: r.label, show: r.show });
+    }
+    if (!r.pdf) offerCorrection(state.lastDoc);
+  }
+  function offerCorrection(doc) {
+    const d = addMsg('sys offer', '', `Shall I correct “${esc(doc.name)}” and hand you back the Word file? <button class="mini">✒ Correct it &amp; return the .docx</button>`);
+    $('button', d).onclick = () => { d.remove(); correctDoc(doc, ''); };
+  }
+
+  // Apply the corrections inside the Word file and offer it back (clean + tracked changes).
+  async function correctDoc(doc, notes) {
+    if (state.busy) return toast('Still working on the last request', true);
+    if (doc.pdf) return addMsg('err', '', 'A PDF cannot be edited in place, sir. Send me the Word version and I shall correct that.');
+    stopSpeaking(); pauseWake();
+    state.busy = true; $('#send').hidden = true;
+    setCore('thinking', 'Taking up the pen…');
+    addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()} · CORRECTIONS`, esc(`Please correct “${doc.name}” and give me the Word file${notes ? ` — ${notes}` : ''}.`));
+    const box = addMsg('ai', 'J.A.R.V.I.S. <span class="tag">— with the red pen</span>', '<div class="md cursor"><span class="thinking-dots">correcting, line by line</span></div>');
+    const out = $('.md', box);
+    let spoken = '';
+    try {
+      const r = await post('/api/correct', { id: doc.id, notes });
+      const n = r.applied.length;
+      const byType = {};
+      r.applied.forEach((c) => { byType[c.type || 'other'] = (byType[c.type || 'other'] || 0) + 1; });
+      const kinds = Object.entries(byType).map(([k, v]) => `${v} ${k}`).join(', ');
+      const lines = [
+        `**${n} correction${n === 1 ? '' : 's'} made** to “${r.name}”${kinds ? ` (${kinds})` : ''}. Your formatting is untouched.`,
+        r.summary ? r.summary : '',
+        '',
+        ...r.applied.slice(0, 12).map((c) => `- ¶${c.para}: “${c.find}” → ${c.replace ? `“${c.replace}”` : '*(removed)*'}${c.why ? ` — ${c.why}` : ''}`),
+        r.applied.length > 12 ? `- …and ${r.applied.length - 12} more, all marked in the tracked-changes copy.` : '',
+        r.skipped.length ? `\n${r.skipped.length} edit${r.skipped.length === 1 ? '' : 's'} could not be placed automatically (the text sits across a link or field):\n` + r.skipped.slice(0, 6).map((c) => `- ¶${c.para}: “${c.find}” → “${c.replace}”`).join('\n') : '',
+        r.manual.length ? '\n**Still for you, sir:**\n' + r.manual.map((m) => `- ${m}`).join('\n') : '',
+      ].filter((x) => x !== '').join('\n');
+      out.innerHTML = md(lines) + `<div class="downloads"><a class="dl primary" href="${r.downloads.clean.url}" download="${esc(r.downloads.clean.name)}">⤓ ${esc(r.downloads.clean.name)}</a><a class="dl" href="${r.downloads.tracked.url}" download="${esc(r.downloads.tracked.name)}">⤓ ${esc(r.downloads.tracked.name)}</a></div>`;
+      // Hand over the corrected copy straight away; the tracked-changes copy is one click away.
+      const a = document.createElement('a'); a.href = r.downloads.clean.url; a.download = r.downloads.clean.name; document.body.appendChild(a); a.click(); a.remove();
+      spoken = `I have made ${n} correction${n === 1 ? '' : 's'}, sir. The corrected document is in your downloads, with a tracked-changes copy beside it if you wish to inspect my work.${r.manual.length ? ` There ${r.manual.length === 1 ? 'is one matter' : 'are ' + r.manual.length + ' matters'} I have left for you.` : ''}`;
+      setCore('idle');
+    } catch (e) {
+      out.innerHTML = ''; addMsg('err', '', esc(e.message)); setCore('error'); setTimeout(() => setCore('idle'), 2500);
+    }
+    out.classList.remove('cursor');
+    state.busy = false; $('#send').hidden = false; scroll();
+    (spoken ? speak(spoken) : Promise.resolve()).then(resumeWake);
+  }
+  $('#doc-input').addEventListener('change', (e) => { uploadDoc(e.target.files[0]); e.target.value = ''; });
+  const studyPanel = $('.console-panel');
+  ['dragenter', 'dragover'].forEach((ev) => studyPanel.addEventListener(ev, (e) => {
+    if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
+    e.preventDefault(); studyPanel.classList.add('dropping');
+  }));
+  ['dragleave', 'drop'].forEach((ev) => studyPanel.addEventListener(ev, (e) => {
+    if (ev === 'dragleave' && studyPanel.contains(e.relatedTarget)) return;
+    studyPanel.classList.remove('dropping');
+  }));
+  studyPanel.addEventListener('drop', (e) => { e.preventDefault(); uploadDoc(e.dataTransfer.files[0]); });
+  // A file dropped anywhere else should not make the browser navigate away.
+  addEventListener('dragover', (e) => e.preventDefault());
+  addEventListener('drop', (e) => { if (!studyPanel.contains(e.target)) e.preventDefault(); });
+
+  $('#cmd-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = $('#cmd').value;
+    $('#cmd').value = '';
+    const wantsFix = /\b(correct|fix|apply|repair|proofread)\b/i.test(v);
+    if (state.attachment) {
+      if (state.busy) return toast('Still working on the last request', true);
+      // "correct it" with a fresh upload goes straight to the red pen; anything else is a review.
+      if (wantsFix && !/\breview\b/i.test(v)) { const att = state.attachment; clearAttachment(); state.lastDoc = { id: att.id, name: att.name, pdf: att.ext === '.pdf' }; return correctDoc(state.lastDoc, v); }
+      return reviewDoc(state.attachment, v);
+    }
+    if (state.lastProject && /\b(publish|github|put (it )?online|public link)\b/i.test(v) && v.length < 80) { const b = document.createElement('button'); return publishProj(state.lastProject, b); }
+    if (state.lastProject && /\b(share|package|zip|send|export)\b/i.test(v) && /\b(it|this|that|project|app|game|program|tool|site)\b/i.test(v) && v.length < 80) return shareProj(state.lastProject, /\b(single|html|one file)\b/i.test(v));
+    if (state.lastDoc && wantsFix && /\b(it|them|this|that|mistakes|errors|document|docx|essay|file|report|corrections|word)\b/i.test(v)) return correctDoc(state.lastDoc, v);
+    run(v);
+  });
+  $('#stop').addEventListener('click', () => state.abort && state.abort.abort());
+
+  // ------------------------------------------------------------ voice out
+  // Neural voice from the local server (Kokoro / macOS), played through a
+  // Web Audio "AI" chain. The core pulses with the real speech level.
+  // Falls back to the browser's own British voice if the server can't speak.
+  const voiceCfg = () => state.status?.tts || { engine: 'browser', voices: [] };
+  let actx = null, chain = null, speakToken = 0, currentSrc = null, meterRaf = 0;
+
+  function audio() {
+    if (actx) { if (actx.state === 'suspended') actx.resume(); return actx; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    actx = new AC();
+    const c = actx;
+    const input = c.createGain();
+    const hp = c.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 85;
+    const warm = c.createBiquadFilter(); warm.type = 'lowshelf'; warm.frequency.value = 220; warm.gain.value = 2.5;
+    const presence = c.createBiquadFilter(); presence.type = 'peaking'; presence.frequency.value = 3200; presence.Q.value = 0.9; presence.gain.value = 3;
+    const air = c.createBiquadFilter(); air.type = 'highshelf'; air.frequency.value = 9000; air.gain.value = -2;
+    // metallic sheen: very short modulated delay (gentle flanger)
+    const fl = c.createDelay(0.05); fl.delayTime.value = 0.006;
+    const flFb = c.createGain(); flFb.gain.value = 0.32;
+    const flWet = c.createGain(); flWet.gain.value = 0.22;
+    const lfo = c.createOscillator(); lfo.frequency.value = 0.35;
+    const lfoAmt = c.createGain(); lfoAmt.gain.value = 0.0018;
+    lfo.connect(lfoAmt).connect(fl.delayTime); lfo.start();
+    // small "suit interior" room
+    const room = c.createDelay(0.2); room.delayTime.value = 0.038;
+    const roomFb = c.createGain(); roomFb.gain.value = 0.18;
+    const roomLp = c.createBiquadFilter(); roomLp.type = 'lowpass'; roomLp.frequency.value = 4200;
+    const roomWet = c.createGain(); roomWet.gain.value = 0.1;
+    const dry = c.createGain();
+    const comp = c.createDynamicsCompressor(); comp.threshold.value = -20; comp.ratio.value = 3; comp.attack.value = 0.004; comp.release.value = 0.2;
+    const out = c.createGain(); out.gain.value = 1.15;
+    const analyser = c.createAnalyser(); analyser.fftSize = 1024;
+
+    input.connect(hp).connect(warm).connect(presence).connect(air);
+    air.connect(dry).connect(comp);
+    air.connect(fl); fl.connect(flFb).connect(fl); fl.connect(flWet).connect(comp);
+    air.connect(room); room.connect(roomLp).connect(roomFb).connect(room); roomLp.connect(roomWet).connect(comp);
+    comp.connect(out).connect(analyser).connect(c.destination);
+    chain = { input, flWet, roomWet, dry, analyser };
+    applyFx();
+    return c;
+  }
+  function applyFx() {
+    if (!chain) return;
+    const on = state.fx;
+    chain.flWet.gain.value = on ? 0.22 : 0;
+    chain.roomWet.gain.value = on ? 0.1 : 0;
+  }
+
+  function startMeter() {
+    cancelAnimationFrame(meterRaf);
+    const core = $('#core');
+    const buf = new Float32Array(chain.analyser.fftSize);
+    let smooth = 0;
+    const tick = () => {
+      chain.analyser.getFloatTimeDomainData(buf);
+      let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      smooth = smooth * 0.6 + Math.min(1, rms * 5) * 0.4;
+      core.style.setProperty('--lvl', smooth.toFixed(3));
+      meterRaf = requestAnimationFrame(tick);
+    };
+    tick();
+  }
+  function stopMeter() { cancelAnimationFrame(meterRaf); $('#core').style.setProperty('--lvl', '0'); }
+
+  function chunkText(t) {
+    const sentences = t.match(/[^.!?;:]+[.!?;:]+["')\]]*|[^.!?;:]+$/g) || [t];
+    const chunks = []; let cur = '';
+    for (let s of sentences) {
+      s = s.trim(); if (!s) continue;
+      if ((cur + ' ' + s).length > 220 && cur) { chunks.push(cur); cur = s; } else cur = cur ? cur + ' ' + s : s;
+    }
+    if (cur) chunks.push(cur);
+    return chunks;
+  }
+
+  async function fetchVoice(text) {
+    const res = await fetch('/api/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
+      body: JSON.stringify({ text, voice: state.voiceId || undefined }),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'voice failed');
+    return actx.decodeAudioData(await res.arrayBuffer());
+  }
+
+  function stopSpeaking() {
+    speakToken++;
+    try { currentSrc && currentSrc.stop(); } catch (_) {}
+    currentSrc = null;
+    if ('speechSynthesis' in window) speechSynthesis.cancel();
+    stopMeter();
+    if (!state.busy && $('#core').classList.contains('speaking')) setCore('idle');
+  }
+
+  async function speak(text, { force = false } = {}) {
+    if (!state.voice && !force) return;
+    stopSpeaking();
+    let t = plain(text);
+    if (!t) return;
+    if (t.length > 900) t = t.slice(0, 900).replace(/[^.!?]*$/, '') + ' The full details are on screen, sir.';
+    if (voiceCfg().engine === 'browser' || state.voiceId === 'browser' || !audio()) return browserSpeak(t);
+    const token = speakToken;
+    const chunks = chunkText(t);
+    try {
+      let next = fetchVoice(chunks[0]);
+      for (let i = 0; i < chunks.length; i++) {
+        const buf = await next;
+        if (token !== speakToken) return;
+        if (i + 1 < chunks.length) next = fetchVoice(chunks[i + 1]);
+        await new Promise((resolve) => {
+          const src = actx.createBufferSource();
+          src.buffer = buf; src.connect(chain.input);
+          src.onended = resolve; currentSrc = src;
+          if (i === 0) { setCore('speaking'); startMeter(); }
+          src.start();
+        });
+        if (token !== speakToken) return;
+      }
+    } catch (e) {
+      if (token !== speakToken) return;
+      console.warn('Local voice failed, using browser voice:', e);
+      return browserSpeak(t);
+    }
+    if (token === speakToken) { stopMeter(); if (!state.busy) setCore('idle'); }
+  }
+
+  let bVoice = null;
+  function pickBrowserVoice() {
+    const vs = speechSynthesis.getVoices();
+    bVoice = vs.find((v) => /Daniel/.test(v.name) && /en-GB/.test(v.lang)) || vs.find((v) => /en-GB/.test(v.lang)) || vs.find((v) => /^en/.test(v.lang)) || null;
+  }
+  if ('speechSynthesis' in window) { pickBrowserVoice(); speechSynthesis.onvoiceschanged = pickBrowserVoice; }
+  function browserSpeak(t) {
+    if (!('speechSynthesis' in window)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const u = new SpeechSynthesisUtterance(t);
+      if (bVoice) u.voice = bVoice;
+      u.rate = 1.0; u.pitch = 0.85;
+      u.onstart = () => setCore('speaking');
+      u.onend = u.onerror = () => { if (!state.busy) setCore('idle'); resolve(); };
+      speechSynthesis.speak(u);
+    });
+  }
+
+  // voice picker + FX toggle
+  function renderVoicePicker() {
+    const sel = $('#voice-select');
+    const cfg = voiceCfg();
+    const opts = [...(cfg.voices || []), { id: 'browser', label: 'Browser voice (basic)' }];
+    if (!state.voiceId || !opts.some((o) => o.id === state.voiceId)) state.voiceId = cfg.voices?.length ? cfg.voice : 'browser';
+    sel.innerHTML = opts.map((o) => `<option value="${esc(o.id)}"${o.id === state.voiceId ? ' selected' : ''}>${esc(o.label)}</option>`).join('');
+  }
+  $('#voice-select').addEventListener('change', (e) => {
+    state.voiceId = e.target.value; store.set('voiceId', state.voiceId);
+    speak('Voice calibrated. How do I sound, sir?', { force: true });
+  });
+  function setFxBtn() { $('#fx-toggle').textContent = 'Acoustics: ' + (state.fx ? 'on' : 'off'); $('#fx-toggle').classList.toggle('active', state.fx); }
+  $('#fx-toggle').addEventListener('click', () => {
+    state.fx = !state.fx; store.set('fx', state.fx); setFxBtn(); applyFx();
+    speak(state.fx ? 'Suit acoustics engaged.' : 'Clean signal.', { force: true });
+  });
+  // Browsers only allow audio after a click/keypress: unlock on first interaction.
+  ['pointerdown', 'keydown'].forEach((ev) => addEventListener(ev, () => audio(), { once: true, capture: true }));
+
+  // ------------------------------------------------------------ voice in
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let rec = null, listening = false;
+  function toggleMic() {
+    if (!SR) return toast('Voice input needs Chrome, Edge or Safari', true);
+    if (listening) { rec.stop(); return; }
+    stopSpeaking();
+    pauseWake();
+    rec = new SR();
+    rec.lang = 'en-GB'; rec.interimResults = true; rec.continuous = false;
+    let finalT = '';
+    rec.onstart = () => { listening = true; $('#mic').classList.add('live'); setCore('listening'); $('#cmd').placeholder = 'Listening…'; };
+    rec.onresult = (e) => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) finalT += e.results[i][0].transcript; else interim += e.results[i][0].transcript;
+      }
+      $('#cmd').value = (finalT + interim).trim();
+    };
+    rec.onerror = (e) => { if (e.error !== 'no-speech' && e.error !== 'aborted') toast('Mic: ' + e.error, true); };
+    rec.onend = () => {
+      listening = false; $('#mic').classList.remove('live'); $('#cmd').placeholder = 'How may I assist, sir?  ( ⌘K )';
+      if (!state.busy) setCore('idle');
+      let said = finalT.trim();
+      said = said.replace(/^(hey |ok |okay )?jarvis[,.]?\s*/i, '');
+      if (said) { $('#cmd').value = ''; run(said); }
+      else { state.convo = false; resumeWake(); }
+    };
+    rec.start();
+  }
+  $('#mic').addEventListener('click', toggleMic);
+  $('#core').addEventListener('click', toggleMic);
+
+  // ------------------------------------------------------------ wake word ("Jarvis, …")
+  // A continuous recogniser that only reacts to phrases containing "Jarvis". It pauses while
+  // JARVIS is working, speaking or the normal mic is open, so it never hears its own voice.
+  let wakeRec = null, wakeWanted = false, wakeHold = false;
+  function setWakeBtn() {
+    const b = $('#wake-toggle');
+    b.textContent = 'Wake word: ' + (state.wake ? 'on' : 'off');
+    b.classList.toggle('active', state.wake);
+  }
+  function startWake() {
+    if (!SR || !state.wake || wakeRec || wakeHold || state.busy || listening) return;
+    wakeWanted = true;
+    const r = new SR();
+    r.lang = 'en-GB'; r.continuous = true; r.interimResults = false;
+    r.onresult = (e) => {
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        if (!e.results[i].isFinal) continue;
+        const heard = e.results[i][0].transcript.trim();
+        const m = heard.match(/\bjarvis\b[,.!?]?\s*(.*)$/i);
+        if (!m) continue;
+        const rest = m[1].trim();
+        stopWake();
+        if (rest.split(/\s+/).length >= 2) run(rest);
+        else { speak('Sir?', { force: true }).then(() => toggleMic()); }
+        return;
+      }
+    };
+    r.onstart = () => $('#wake-toggle').classList.add('hearing');
+    r.onerror = (e) => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        state.wake = false; store.set('wake', false); setWakeBtn();
+        toast('Wake word needs microphone permission', true);
+      }
+    };
+    r.onend = () => {
+      $('#wake-toggle').classList.remove('hearing');
+      wakeRec = null;
+      // Browsers end continuous recognition after a silence; restart if still wanted.
+      if (wakeWanted && state.wake) setTimeout(startWake, 400);
+    };
+    wakeRec = r;
+    try { r.start(); } catch (_) { wakeRec = null; }
+  }
+  function stopWake() { wakeWanted = false; if (wakeRec) { try { wakeRec.abort(); } catch (_) {} wakeRec = null; } }
+  function pauseWake() { wakeHold = true; stopWake(); }
+  function resumeWake() { wakeHold = false; setTimeout(startWake, 300); }
+  $('#wake-toggle').addEventListener('click', () => {
+    if (!SR) return toast('Wake word needs Chrome, Edge or Safari', true);
+    state.wake = !state.wake; store.set('wake', state.wake); setWakeBtn();
+    if (state.wake) { wakeHold = false; startWake(); toast('Listening for “Jarvis”'); } else stopWake();
+  });
+
+  // ------------------------------------------------------------ agenda
+  function fmtTime(iso) { return new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); }
+  function renderAgenda(a) {
+    const ul = $('#agenda');
+    $('#agenda-refresh').classList.toggle('spin', !!a.refreshing);
+    $('#agenda-age').textContent = a.fetchedAt ? ago(a.fetchedAt).toUpperCase() : '—';
+    if (!a.events.length) {
+      ul.innerHTML = `<li class="empty">${a.error ? 'Calendar unavailable: ' + esc(a.error) : a.fetchedAt ? 'Nothing scheduled. A clear runway, sir.' : 'Fetching calendar…'}</li>`;
+      return;
+    }
+    const todayStr = new Date().toLocaleDateString('en-CA');
+    const now = Date.now();
+    ul.innerHTML = '';
+    let lastDay = '';
+    for (const e of a.events.slice(0, 12)) {
+      const day = e.allDay ? e.start.slice(0, 10) : new Date(e.start).toLocaleDateString('en-CA');
+      const li = document.createElement('li');
+      const start = new Date(e.start).getTime(), end = new Date(e.end || e.start).getTime();
+      if (!e.allDay && start <= now && end > now) li.classList.add('now');
+      else if (!e.allDay && start - now < 60 * 60000 && start > now) li.classList.add('soon');
+      const dayTag = day !== lastDay && day !== todayStr ? `<span class="a-day">${day > todayStr ? 'TOMORROW' : ''}</span>` : '';
+      lastDay = day;
+      li.innerHTML = `<span class="a-time">${dayTag}${e.allDay ? 'All day' : fmtTime(e.start)}</span><span><span class="a-title">${esc(e.title)}</span>${e.location ? `<span class="t-meta">${esc(e.location)}</span>` : ''}</span>`;
+      ul.appendChild(li);
+    }
+  }
+  async function loadAgenda() { try { renderAgenda(await api('/api/agenda')); } catch (_) {} }
+  $('#agenda-refresh').addEventListener('click', async () => {
+    $('#agenda-refresh').classList.add('spin');
+    try { await post('/api/agenda/refresh', {}); } catch (e) { toast(e.message, true); }
+  });
+
+  // ------------------------------------------------------------ vault health
+  async function loadHealth() {
+    try { state.health = await api('/api/health'); } catch (_) { return; }
+    const h = state.health;
+    const cell = (k, val, pct, level) => {
+      $('#h-' + k).textContent = val;
+      $('#hb-' + k).style.width = Math.max(4, Math.min(100, pct)) + '%';
+      const btn = $('#h-' + k).parentElement;
+      btn.classList.toggle('warn', level === 'warn'); btn.classList.toggle('bad', level === 'bad');
+    };
+    cell('inbox', h.inbox, h.inbox * 10, h.inbox > 10 ? 'bad' : h.inbox > 5 ? 'warn' : '');
+    cell('orphans', h.orphans, h.orphans * 5, h.orphans > 15 ? 'warn' : '');
+    const late = h.overdue + h.dueToday;
+    cell('overdue', late, late * 15, h.overdue ? 'bad' : h.dueToday ? 'warn' : '');
+    cell('streak', h.streak, (h.streak / 30) * 100, h.dailyToday ? '' : 'warn');
+    $('#health-note').textContent = h.dailyToday ? "today's page written" : 'no page yet today';
+  }
+  $$('.health button').forEach((b) => b.addEventListener('click', () => {
+    const h = state.health; if (!h) return;
+    const k = b.dataset.h;
+    if (k === 'inbox') return h.inbox ? runSpecialCmd('/process-inbox', 'PROCESS INBOX') : sys('Inbox is empty.');
+    if (k === 'orphans') {
+      if (!h.orphanList.length) return sys('Every note is linked. Impeccable, sir.');
+      addMsg('sys', '', md('**Unlinked notes** (click one to open, or run CONNECT NOTES):\n' + h.orphanList.map((p) => `- [[${p.split('/').pop().replace(/\.md$/i, '')}]]`).join('\n')));
+      return;
+    }
+    if (k === 'overdue') {
+      if (!h.taskList.length) return sys('Nothing due or overdue. Add due dates with 📅 YYYY-MM-DD.');
+      addMsg('sys', '', md('**Due and overdue**\n' + h.taskList.map((t) => `- ${t.due < new Date().toLocaleDateString('en-CA') ? '⚠ ' : ''}${t.text} (${t.due}) · [[${t.path.split('/').pop().replace(/\.md$/i, '')}]]`).join('\n')));
+      return;
+    }
+    if (k === 'streak') sys(`${h.streak}-day daily-note streak${h.dailyToday ? '.' : '. No daily note yet today, run DAILY BRIEF to keep it alive.'}`);
+  }));
+  function runSpecialCmd(cmd, label) { run(cmd, { provider: 'claude', fresh: true, label }); }
+
+  // ------------------------------------------------------------ undo
+  async function loadHistory() {
+    try {
+      const h = await api('/api/history');
+      const b = $('#undo');
+      b.hidden = !h.last;
+      if (h.last) b.title = `Undo “${h.last.label}” (${h.last.count} file${h.last.count === 1 ? '' : 's'}, ${ago(h.last.at)})`;
+    } catch (_) {}
+  }
+  async function undoLast() {
+    let h;
+    try { h = await api('/api/history'); } catch (e) { return toast(e.message, true); }
+    if (!h.last) return toast('Nothing to undo', true);
+    const list = h.last.files.map((f) => `${f.status === 'A' ? 'delete' : 'restore'}  ${f.path}`).join('\n');
+    if (!confirm(`Undo the last AI run?\n\n“${h.last.label}”\n\n${list}${h.last.count > h.last.files.length ? '\n…' : ''}`)) return;
+    try {
+      const r = await post('/api/undo', {});
+      sys(`Undone: “${r.label}”. ${r.restored.length} file${r.restored.length === 1 ? '' : 's'} put back.${r.skipped.length ? ` Skipped (edited again since): ${r.skipped.join(', ')}.` : ''}`);
+      toast('Undone, sir.');
+    } catch (e) { toast(e.message, true); }
+    loadTasks(); loadNotes(); loadStatus(); loadHealth(); loadHistory();
+  }
+  $('#undo').addEventListener('click', undoLast);
+
+  // ------------------------------------------------------------ live server events
+  function connectEvents() {
+    const es = new EventSource('/api/events');
+    es.addEventListener('agenda', (e) => { try { renderAgenda(JSON.parse(e.data)); } catch (_) {} });
+    es.addEventListener('config', () => { loadStatus().then(renderVoicePicker); toast('Settings refreshed, sir.'); });
+    es.addEventListener('notice', (e) => { try { sys(JSON.parse(e.data).message); } catch (_) {} });
+    es.addEventListener('alert', (e) => {
+      let a; try { a = JSON.parse(e.data); } catch (_) { return; }
+      addMsg('alert', '', '⚠ ' + esc(a.text));
+      toast('⚠ ' + a.text);
+      if (!state.busy && !listening) { pauseWake(); speak(a.speak || a.text).then(resumeWake); }
+    });
+    // EventSource reconnects by itself after a server restart.
+  }
+
+  // ------------------------------------------------------------ keys
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#cmd').focus(); }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') { e.preventDefault(); toggleMic(); }
+    if (e.key === 'Escape') { state.convo = false; if (!$('#viewer').hidden) $('#viewer').hidden = true; else if (state.abort) state.abort.abort(); else stopSpeaking(); }
+  });
+
+  // ------------------------------------------------------------ boot
+  async function boot() {
+    buildCore(); particles(); clock(); setInterval(clock, 1000);
+    setProvider(state.provider); setVoiceBtn(); setFxBtn(); setWakeBtn();
+    const log = $('#boot-log'), bar = $('#boot-progress');
+    const line = async (t, cls = '', ms = 170) => { log.innerHTML += cls ? `<span class="${cls}">${esc(t)}</span>\n` : esc(t) + '\n'; await new Promise((r) => setTimeout(r, ms)); };
+    await line('Lighting the lamps…', '', 260); bar.style.width = '20%';
+    const s = await loadStatus(); bar.style.width = '45%';
+    if (s) {
+      await line(`Opening the library, “${s.vaultName}” — ${s.vaultOk ? s.stats.notes + ' volumes on the shelves' : 'I cannot find it, sir'}`, s.vaultOk ? 'ok' : 'warn');
+      const staff = [['Claude', s.claude.available], ['Codex', s.codex.available], ['Gemini', s.gemini?.available], ['Grok', s.grok?.available]];
+      const present = staff.filter((x) => x[1]).map((x) => x[0]), absent = staff.filter((x) => !x[1]).map((x) => x[0]);
+      await line(`Summoning the staff — ${present.length ? present.join(', ') + ' present' : 'no one answers'}${absent.length ? '; ' + absent.join(', ') + ' away' : ''}`, absent.length ? 'warn' : 'ok');
+    } else {
+      await line('The house is not answering, sir.', 'warn');
+    }
+    renderVoicePicker();
+    if (s && s.tts) await line('Clearing my throat…', 'ok');
+    bar.style.width = '75%';
+    await Promise.all([loadTasks(), loadNotes(), loadAgenda(), loadHealth(), loadHistory()]);
+    connectEvents();
+    if (s && !s.features?.spotify) $('#proto-music').hidden = true;
+    await line('All is in order, sir.', 'ok', 420); bar.style.width = '100%';
+    $('#boot').classList.add('gone');
+    $('#greeting').textContent = greetingText();
+    const st = s && s.stats;
+    sys(`${greetingText()} ${st ? `You have ${st.openTasks} matter${st.openTasks === 1 ? '' : 's'} pending and ${st.inbox ? st.inbox + ' item' + (st.inbox === 1 ? '' : 's') + ' in the post' : 'nothing in the post'}${st.dailyNote ? '.' : '. Today\'s page has not been written; Daily Brief will see to it.'}` : ''}`);
+    sys('Type, or touch the watch to speak. I can plan your day, keep your notes, look into anything, or build what you need in the workshop.');
+    if (state.sessions[state.provider]) sys(`Continuing previous ${state.provider} session. Press NEW SESSION to start fresh.`);
+    $('#cmd').focus();
+    setInterval(() => { if (!state.busy) { loadTasks(); loadStatus(); } }, 30000);
+    setInterval(() => { if (!state.busy) { loadHealth(); loadAgenda(); } }, 5 * 60000);
+    if (state.wake) startWake();
+
+    // First visit of the day: deliver the morning briefing automatically.
+    try {
+      const b = await api('/api/briefing');
+      if (b.due && s?.claude?.available) {
+        if (!actx || actx.state !== 'running') sys('Morning briefing coming up. Click anywhere if you want it read aloud.');
+        runSpecial('briefing', 'MORNING BRIEF');
+      }
+    } catch (_) {}
+  }
+  boot();
+})();

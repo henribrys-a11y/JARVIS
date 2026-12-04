@@ -1,0 +1,120 @@
+# J.A.R.V.I.S.
+
+A local assistant HUD for your Obsidian vault, powered by **Claude Code** and **Codex** through your existing subscriptions. No API keys are needed.
+
+## Start it
+
+JARVIS runs as a background service that starts at login and restarts itself if it crashes. Open http://localhost:7777, or double-click **`start.command`**.
+
+Manage the service with `~/JARVIS/bin/jarvis`:
+
+| Command | What it does |
+|---|---|
+| `bin/jarvis install` | Start now and at every login |
+| `bin/jarvis restart` | Restart (needed after editing `server.js`, not after `config.json`) |
+| `bin/jarvis stop` / `start` | Stop or start it |
+| `bin/jarvis status` / `logs` | Check it's running / follow `logs/jarvis.log` |
+| `bin/jarvis uninstall` | Remove the login service |
+
+Without the service: `cd ~/JARVIS && node server.js --open` (Ctrl+C to stop).
+
+## How "no API key" works
+
+JARVIS doesn't call any AI API itself. It runs the official command-line tools that are already signed in on this Mac:
+
+| Engine | Command it runs | Signed in with |
+|---|---|---|
+| Claude | `claude -p … --output-format stream-json` | your Claude Pro/Max login (`claude` → `/login`) |
+| Codex | `codex exec --json …` | your ChatGPT login (`codex login`) |
+| Gemini | `agy -p … --output-format stream-json` (Antigravity CLI) | your Google login (run `agy` once) |
+| Grok | `grok -p … --output-format streaming-json` | your SuperGrok or X Premium+ login (`grok login`) |
+
+Before starting a CLI, the server removes `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY` and `GROK_API_KEY` from its environment. That way a stray key can't quietly switch you to paid API billing. Usage counts against your normal subscription limits.
+
+Both tools run **inside your vault folder**, so they read and follow `CLAUDE.md` and can use your `/daily`, `/capture`, `/process-inbox`, `/weekly-review` and `/connect` commands.
+
+## What's on screen
+
+- **Comms console**: chat with Claude, Codex, Gemini or Grok (use the toggle). Replies stream in live, and each file the AI reads or edits shows as an amber line. The conversation continues until you press **NEW SESSION**.
+- **Voice**: click the arc reactor or the mic (or press ⌘J) to talk, and say "Jarvis, …" if you like. Turn on **VOICE: ON** to have replies read aloud in a British voice. Voice input works in Chrome and Safari; in Safari, Siri/Dictation must be enabled.
+- **Mission objectives**: every `- [ ]` task across your vault. Click a task to tick it off in the actual note, or Alt-click to open its note. New objectives go under `## Today` in `Areas/To-do.md`.
+- **Protocols**: one-click buttons that run your Claude Code commands. They run in a fresh session so they don't clutter the chat.
+- **Vault archive**: your most recent notes plus full-text search. Click a note to read it, or use **OPEN IN OBSIDIAN** and **ASK JARVIS** from there.
+- **✦ AUTO** (default): JARVIS decides who handles each request. Clear cases are instant (slash commands go to Claude, "ask grok …" goes to Grok, "second opinion" goes to the swarm). Everything else is decided by a quick, cheap Claude Haiku call: coding goes to Claude or Codex in the coding workspace, real-time news and X to Grok, calendar and music to Claude, big decisions to the swarm. Follow-ups stay with the same engine. Each reply shows where it was routed and why.
+- **Coding**: when a request is a coding job, the engine works in `~/JARVIS-Code` (`codeWorkspace`) instead of your vault. It makes a folder per project, writes the code, installs dependencies, runs it to check it works, and tells you how to run it. Here engines may run dev tools (npm, node, python, pip, git, swift, cargo and others, see `codeTools` in `server.js`) and reach the network, but not delete files or pipe downloads into a shell. Coding jobs get up to 45 minutes (`codeTimeoutMinutes`).
+- **Review a Document**: drop a Word document (.docx, also .doc, .rtf, .odt, .txt, .md, .pdf) onto The Study, or use the **Review a Document** service. Type an optional brief (word limit, referencing style, rubric, focus) and press Proceed. JARVIS checks everything: verdict and grade, the brief and word count, spelling and grammar (every error quoted with its paragraph number), clarity, structure and argument, facts and figures (key ones verified on the web), citations and references, consistency and formatting, plus the top 5 fixes. The full report is saved to `Resources/Reviews/` in your vault (undo works on it); your original file is never changed. AUTO uses Claude for reviews; pick Council for every model's opinion. Uploads are kept in `~/JARVIS/uploads/`.
+- **Corrections back as Word**: after a review, press **✒ Correct it & return the .docx** (or type "correct it"; with a fresh upload, typing "correct it" skips straight to corrections). JARVIS fixes spelling, grammar, punctuation, clumsy phrasing, consistency, certain factual errors and citation formatting, inside your own Word file so styles and layout survive. You get two files: **(corrected).docx** (downloads automatically) and **(tracked changes).docx**, where every edit is a Word tracked change by "J.A.R.V.I.S." that you can accept or reject. He never adds content or invents sources; anything that needs you (missing references, too short, weak argument) is listed under *Still for you*. Non-Word files (.rtf, .odt, .txt…) are converted to .docx first; PDFs can be reviewed but not corrected in place.
+- **Shareable programs**: coding jobs are built to be sent to other people. With no platform named, apps are made as one self-contained `index.html` (no install, no internet, opens on any phone or computer); desktop tools say which systems they run on. Every project gets a README and never contains keys, passwords or paths from this Mac. After a build, a workshop card offers **▶ Try it** (opens on `localhost:7778`, a separate origin so project code can't touch JARVIS), **⤓ Single file**, **⤓ Package for sharing** (a clean .zip without `node_modules`, virtualenvs, `.git` or `.env` secrets) and **Show in Finder** (then AirDrop, Mail or Messages). Packages land in your downloads and in `~/JARVIS-Code/_shared/`. **The Workshop** service lists every project; "share it" or "package it" works by voice or text too.
+- **⚒ Team build**: for a new app, game, website or program, AUTO (or the **⚒ Team** button) puts every AI to work on it together: **Claude** (Architect) writes `PLAN.md` with an acceptance checklist, **Codex** (Builder) implements and tests it, **Gemini** and **Grok** (Reviewers) inspect it read-only in parallel for bugs, gaps, design, accessibility and secrets, then **Claude** (Lead) fixes every valid point and finishes the README. Each stage shows live in its own card. Roles fall back to whoever is available. Expect 10-30 minutes; it uses all four subscriptions.
+- **🌐 Publish link**: on any workshop card. After you confirm, JARVIS creates a public GitHub repository under your account (signed in with `gh auth login`) and, for web apps, switches on GitHub Pages, giving a link like `https://<you>.github.io/<project>/` that anyone can open. Commits use GitHub's private no-reply email. Delete a repository on github.com whenever you like. Typing "publish it" works too.
+- **Swarm**: choose **⬡ SWARM** in the provider switch. Your question goes to every engine at once (Claude, Codex, Gemini, Grok), each answers on its own in read-only mode, and you watch them work side by side. Then Claude merges the answers into one reply, says where they disagreed and which one it sided with, and reads it out. Engines that aren't signed in are skipped with a note. Swarm never edits files: switch back to one engine to act on the answer.
+- **Agenda**: today's and tomorrow's Google Calendar events. Refreshed hourly (6:00 to 23:00), after JARVIS changes your calendar, or with ↻.
+- **Heads-up alerts**: JARVIS speaks up and sends a Mac notification 10 minutes before each event (`alertMinutes`), and once a day after 9:00 about tasks due today or overdue. Due dates are read from `📅 2026-11-30`, `due:: 2026-11-30` or `@due(2026-11-30)`.
+- **Morning briefing**: the first time you open the HUD each day, JARVIS reads out your schedule, top 3 priorities, yesterday's open loops and the inbox. Also on the **MORNING BRIEF** button. Turn off with `"autoBriefing": false`.
+- **Debrief**: **DEBRIEF** starts a spoken end-of-day conversation (three questions, the mic opens by itself after each one), then writes a Debrief section into today's daily note and updates the To-do. Esc ends it.
+- **Focus music**: **FOCUS MUSIC** (or "play some jazz") finds music with the Spotify connector and plays it in the Spotify app via `bin/spotify`.
+- **Wake word**: **WAKE: ON** keeps the mic listening for "Jarvis, …". It pauses while JARVIS works or speaks. Note: in Chrome, browser speech recognition sends mic audio to Google while it listens.
+- **Vault health**: inbox count, unlinked notes, due/overdue tasks and your daily-note streak. Click a gauge for details.
+- **Undo**: JARVIS snapshots the vault before and after every AI run. **↺ UNDO** (in the console header, or under a reply) puts back exactly the files that run changed. Files you edited again since are left alone. The history lives in `~/JARVIS/.vault-history`, not in your vault.
+- **Quick capture**: **CAPTURE** writes a note to `Inbox/` straight away. **FILE WITH AI** runs `/capture` so Claude files and links it.
+
+Shortcuts: ⌘K focuses the input, ⌘J toggles the mic, Esc closes the viewer or aborts a running request.
+
+## JARVIS voice
+
+Replies are spoken by **Kokoro**, a free neural voice model that runs entirely on this Mac. Nothing is sent online, and you don't need an API key or account. It lives in `tts/` (Python venv + models, about 350 MB).
+
+- **Voice picker** (top of the console): George (default), a George × Fable blend, Fable, Lewis, Daniel, or the built-in macOS voices. Choosing one plays a test line.
+- **FX: ON/OFF** switches the subtle "suit" filter (EQ, a light metallic flanger and a small room) on or off.
+- **VOICE: ON/OFF** mutes spoken replies. Esc stops JARVIS mid-sentence.
+- Default voice and speed live in `config.json` (`ttsVoice`, `ttsSpeed`). You can also blend voices, e.g. `"bm_george:70,bm_lewis:30"`.
+- Samples of each voice are in `tts/samples/`.
+
+## Safety
+
+- The server only listens on `127.0.0.1`, so other devices can't reach it. It rejects requests from other websites, using Host/Origin checks and a required header.
+- The vault endpoints can't read or write outside the vault or inside hidden folders.
+- **Claude** can auto-edit files in the vault (`acceptEdits`), but it can only run the shell commands pre-approved in `server.js` (vault search, `ls`, `mv`, `mkdir`, `date`, …) plus any you add in `claudeExtraTools`. Anything else is blocked, and the HUD tells you what was blocked.
+- **Codex** runs in its `workspace-write` sandbox, which can write inside the vault and has no network for shell commands.
+- **Gemini** runs with `--approval-mode auto_edit`: it can edit files but can't run shell commands without approval, so those are blocked.
+- **Grok** uses the same `claudePermissionMode` (`acceptEdits`): it can edit files in the vault, other actions are blocked.
+- To allow more, edit `config.json`. **↺ UNDO** covers one AI run at a time; Time Machine is still worth having.
+
+## Settings (`config.json`)
+
+| Key | What it does |
+|---|---|
+| `vault` | Path to your vault |
+| `port` | Default 7777 |
+| `todoFile` / `todoSection` | Where new objectives go |
+| `dailyFolder` / `inboxFolder` | Match your `/daily` and capture folders |
+| `claudeModel` / `codexModel` / `geminiModel` | Leave empty to use each CLI's default |
+| `grokModel` | Grok model (empty = the CLI's default; `grok models` lists them) |
+| `geminiApprovalMode` | `auto_edit` (default), `default` or `plan` (read-only) |
+| `claudeExtraTools` | Extra tools Claude may use without asking, e.g. `["Bash(git:*)", "Bash(open:*)"]` |
+| `claudePermissionMode` | `acceptEdits` (default) or `plan` for read-only |
+| `codexSandbox` | `workspace-write` (default) or `read-only` |
+| `runTimeoutMinutes` | Stops runaway jobs (default 15) |
+| `routerModel` | Model that picks the engine in AUTO mode (default `haiku`) |
+| `codeWorkspace` / `codeTimeoutMinutes` | Folder for coding projects (default `~/JARVIS-Code`) and their time limit |
+| `codeExtraTools` | Extra tool rules for coding jobs, e.g. `["Bash(docker:*)"]` |
+| `disabledEngines` | Engines to leave out of AUTO, swarm and the switch, e.g. `["gemini"]` |
+| `swarmJudge` | Engine that merges swarm answers (default `claude`) |
+| `swarmTimeoutMinutes` | Time limit per swarm agent (default 5) |
+| `autoBriefing` | Morning briefing on first visit each day (default `true`) |
+| `alertMinutes` | Minutes before an event to warn you; `0` turns event alerts off (default 10) |
+| `agendaRefreshMinutes` / `agendaModel` | How often the calendar is fetched (default 60) and with which Claude model (default `haiku`, the cheapest) |
+| `notifications` | macOS notifications for alerts (default `true`) |
+| `vaultSnapshots` | Snapshot the vault around every AI run, for undo (default `true`) |
+| `calendarToolPrefix` | Name prefix of your Google Calendar connector's tools |
+
+Settings reload by themselves when you save `config.json` (except `port`).
+
+## Troubleshooting
+
+- **CLAUDE/CODEX OFFLINE**: the tool isn't installed or isn't on the PATH. Run `which claude` / `which codex` in Terminal.
+- **"log in" errors**: run `claude` (then `/login`) or `codex login` once in Terminal.
+- **Port busy**: JARVIS is already running. Just open http://localhost:7777.
+- **GEMINI OFFLINE / auth errors**: Gemini runs through Google's Antigravity CLI. Run `agy` once in Terminal, sign in with Google, then remove `"gemini"` from `disabledEngines` in `config.json`.
+- **GROK OFFLINE / "Not signed in"**: run `grok login` once in Terminal. It needs a SuperGrok or X Premium+ subscription.
+- **Agenda says "Calendar unavailable"**: check the Google Calendar connector is connected in Claude (`claude mcp list`), then press ↻.
