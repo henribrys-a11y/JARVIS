@@ -91,6 +91,8 @@ function loadConfig() {
     autoFallback: c.autoFallback !== false,
     mailWatch: c.mailWatch !== false,
     uploadKeepDays: Math.max(1, Number(c.uploadKeepDays || 30)),
+    reviewTimeoutMinutes: Number(c.reviewTimeoutMinutes || 12),
+    stallMinutes: Number(c.stallMinutes || 12),
   };
 }
 let CFG = loadConfig();
@@ -1577,6 +1579,16 @@ async function routeRequest(message, last) {
   if (!avail.length) throw httpError(503, 'No AI engines are installed.');
   const quick = heuristicRoute(message, avail);
   if (quick) return { ...quick, by: 'rule' };
+  // Short replies skip the router call: follow-ups stay put, small talk goes to Claude.
+  const words = message.split(/\s+/).filter(Boolean).length;
+  const lastEngine = last && avail.includes(last.engine) ? last.engine : null;
+  if (words <= 6 && lastEngine && /^(yes|yeah|yep|no|nope|ok(ay)?|sure|please|do it|go ahead|and|also|what about|how about|then|thanks?|thank you|perfect|great|more|again|try again|continue|carry on|keep going|why|really)\b/i.test(message.trim())) {
+    return { mode: 'single', engine: lastEngine, workspace: last.workspace === 'code' ? 'code' : 'vault', reason: 'a follow-up, so the same engine', by: 'rule' };
+  }
+  if (words <= 4 && !CODE_RE.test(message)) {
+    const k = keywordRoute(message, avail);
+    return { ...k, reason: k.reason === 'general request' ? 'a quick word' : k.reason, by: 'rule' };
+  }
   if (!BIN.claude) return { ...keywordRoute(message, avail), by: 'keywords' };
   const prompt = [
     'You route requests for a personal AI assistant. Pick who handles this request.',
@@ -1702,7 +1714,8 @@ async function handleTeam(req, res, body) {
   const stage = (st, args) => {
     send('stage', { id: st.id, state: 'working' });
     const emit = (ev, d) => { if (['text', 'tool', 'error'].includes(ev)) send('stage-ev', { id: st.id, ev, ...d }); };
-    const p = runAgent(st.agent, args, emit, timeout, CFG.codeWorkspace, 'team');
+    const limit = st.role === 'Reviewer' ? Math.min(timeout, CFG.reviewTimeoutMinutes * 60000) : timeout;
+    const p = runAgent(st.agent, args, emit, limit, CFG.codeWorkspace, 'team', CFG.stallMinutes * 60000);
     if (emit.child) children.push(emit.child);
     return p.then((r) => { send('stage', { id: st.id, state: r.text ? 'done' : 'failed', error: r.error }); return r; });
   };
@@ -1764,7 +1777,9 @@ async function handleTeam(req, res, body) {
   ].join('\n')));
   log(`TEAM ▸ ${project} finished in ${Math.round((Date.now() - started) / 60000)} min`);
   const proj = (await listProjects()).find((p) => p.name === project);
-  finish({ ok: !!fix.text, project, web: !!(proj && proj.web), summary: fix.text, minutes: Math.round((Date.now() - started) / 60000) });
+  // If the final pass failed, still hand back what the builder made.
+  const summary = fix.text || (build.text ? `The final pass did not finish (${fix.error || 'no answer'}), so these are the builder's notes. The project works as built; ask me to "finish ${project}" to complete the review fixes.\n\n${build.text}` : '');
+  finish({ ok: !!summary, partial: !fix.text, project, web: !!(proj && proj.web), summary, minutes: Math.round((Date.now() - started) / 60000) });
 }
 
 // ---------------------------------------------------------------- swarm
@@ -1793,11 +1808,12 @@ function swarmArgs(provider, prompt) {
 }
 
 // Run one engine headless and collect its reply. `emit(event, data)` forwards live progress.
-function runAgent(provider, args, emit, timeoutMs, cwd = CFG.vault, mode = null) {
+function runAgent(provider, args, emit, timeoutMs, cwd = CFG.vault, mode = null, idleMs = 0) {
   const t0 = Date.now();
   return new Promise((resolve) => {
-    let text = '', error = '', stderr = '', done = false;
+    let text = '', error = '', stderr = '', done = false, lastActivity = Date.now();
     const send = (ev, d) => {
+      lastActivity = Date.now();
       if (ev === 'text') text += d.text;
       else if (ev === 'result' && d.text && !text) text = d.text;
       else if (ev === 'error') {
@@ -1815,9 +1831,14 @@ function runAgent(provider, args, emit, timeoutMs, cwd = CFG.vault, mode = null)
     });
     child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
     child.on('error', (e) => { error = e.message; });
-    const timer = setTimeout(() => { error = error || 'timed out'; child.kill('SIGTERM'); }, timeoutMs);
+    const timer = setTimeout(() => { error = error || `timed out after ${Math.round(timeoutMs / 60000)} min`; child.kill('SIGTERM'); }, timeoutMs);
+    // A stage that goes silent (stuck command, hung connection) is stopped instead of eating the whole time limit.
+    child.stdout.on('data', () => { lastActivity = Date.now(); });
+    const idle = idleMs ? setInterval(() => {
+      if (Date.now() - lastActivity > idleMs) { error = error || `stalled: no progress for ${Math.round(idleMs / 60000)} min`; child.kill('SIGTERM'); }
+    }, 15000) : null;
     child.on('close', () => {
-      clearTimeout(timer);
+      clearTimeout(timer); if (idle) clearInterval(idle);
       if (done) return; done = true;
       if (!text.trim() && !error) error = stderr.trim().split('\n').slice(-2).join(' ') || 'no answer';
       if (mode) ledger.add({ provider, mode, ok: !error && !!text.trim(), ms: Date.now() - t0 });
@@ -1918,10 +1939,12 @@ const agenda = {
       child.stdout.on('data', (d) => { out += d; });
       child.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
       child.on('error', (e) => { err += e.message; });
-      const timer = setTimeout(() => child.kill('SIGTERM'), 180000);
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, 300000);
       child.on('close', () => {
         clearTimeout(timer);
         try {
+          if (!out.trim()) throw new Error(timedOut ? 'calendar check timed out' : 'no reply from Claude' + (err.trim() ? ': ' + err.trim().split('\n').pop().slice(0, 120) : ''));
           const r = JSON.parse(out);
           const txt = String(r.result || '');
           let parsed = null;
@@ -1967,7 +1990,8 @@ const agenda = {
     const tick = () => {
       const h = new Date().getHours();
       const last = Math.max(this.data.fetchedAt || 0, this.data.triedAt || 0);
-      if (h >= 6 && h < 23 && Date.now() - last > CFG.agendaRefreshMinutes * 60000 - 5000) this.refresh('scheduled');
+      const every = this.data.error ? 10 * 60000 : CFG.agendaRefreshMinutes * 60000; // retry a failure sooner
+      if (h >= 6 && h < 23 && Date.now() - last > every - 5000) this.refresh(this.data.error ? 'retry' : 'scheduled');
     };
     setTimeout(tick, 8000);
     setInterval(tick, 5 * 60000);
