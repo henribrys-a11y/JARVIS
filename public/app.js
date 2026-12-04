@@ -352,6 +352,12 @@
     $$('.provider-switch button').forEach((b) => b.classList.toggle('active', b.dataset.p === p));
   }
   $$('.provider-switch button').forEach((b) => b.addEventListener('click', () => setProvider(b.dataset.p)));
+  $('#keep-convo').addEventListener('click', async () => {
+    const markdown = transcriptMarkdown();
+    if (!markdown.trim()) return toast('Nothing to keep yet, sir.', true);
+    try { const r = await post('/api/transcript', { markdown }); toast('Filed in the library, sir.'); sys(`Conversation kept as “${r.path.split('/').pop().replace(/\.md$/, '')}”.`); loadNotes(); }
+    catch (e) { toast(e.message, true); }
+  });
   $('#new-session').addEventListener('click', () => {
     state.sessions = {}; store.set('sessions', state.sessions);
     state.convo = false;
@@ -376,13 +382,50 @@
   }
   const sys = (t) => addMsg('sys', '', esc(t));
 
+  // The Study survives a reload: the last 60 messages are kept in this browser. Restored
+  // messages are read-only (their buttons belonged to the old page).
+  let saveTimer = null;
+  new MutationObserver(() => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      const msgs = $$('.msg', con).filter((m) => !m.querySelector('.cursor') && !m.classList.contains('greet') && !m.classList.contains('divider')).slice(-60);
+      let html = msgs.map((m) => m.outerHTML).join('');
+      if (html.length > 400000) html = html.slice(-400000).replace(/^[\s\S]*?(?=<div class="msg )/, '');
+      store.set('console', html);
+    }, 800);
+  }).observe(con, { childList: true, subtree: true, characterData: true });
+  function restoreConsole() {
+    const html = store.get('console', '');
+    if (!html) return false;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    tmp.querySelectorAll('button, input, select, a.dl').forEach((b) => b.remove());
+    tmp.querySelectorAll('.msg').forEach((m) => m.classList.add('restored'));
+    con.innerHTML = tmp.innerHTML;
+    addMsg('sys divider', '', '— earlier conversation above —');
+    return true;
+  }
+  // Save the visible conversation as a note in the inbox.
+  function transcriptMarkdown() {
+    const me = state.status?.user || 'Me';
+    return $$('.msg', con).filter((m) => !m.classList.contains('divider') && !m.classList.contains('greet')).map((m) => {
+      const who = m.querySelector('.who')?.innerText.trim() || '';
+      const body = (m.querySelector('.body .md') || m.querySelector('.body'))?.innerText.trim() || '';
+      if (!body) return '';
+      if (m.classList.contains('user')) return `**${me}:** ${body}`;
+      if (m.classList.contains('ai')) return `**${who.replace(/\s+/g, ' ') || 'J.A.R.V.I.S.'}**\n\n${body}`;
+      return `> ${body.replace(/\n/g, '\n> ')}`;
+    }).filter(Boolean).join('\n\n');
+  }
+
   // ------------------------------------------------------------ run an agent turn
   // If an engine fails without answering, hand the request to the next one that is up.
-  function fallbackFor(provider, workspace, tried) {
-    const order = workspace === 'code' ? ['claude', 'codex', 'gemini', 'grok'] : ['claude', 'gemini', 'grok', 'codex'];
+  function fallbackFor(provider, workspace, tried, images = []) {
+    let order = workspace === 'code' ? ['claude', 'codex', 'gemini', 'grok'] : ['claude', 'gemini', 'grok', 'codex'];
+    if (images.length) order = ['claude', 'codex']; // only they can see pictures
     return order.find((p) => !tried.includes(p) && state.status?.[p]?.available && !(state.status.resting || []).includes(p));
   }
-  async function run(message, { provider = state.provider, fresh = false, label = '', show = '', workspace = 'vault', routed = null, tried = [] } = {}) {
+  async function run(message, { provider = state.provider, fresh = false, label = '', show = '', workspace = 'vault', routed = null, tried = [], images = [] } = {}) {
     message = String(message || '').trim();
     if (!message || state.busy) { if (state.busy) toast('Still working on the last request', true); return; }
     if (provider === 'swarm') return runSwarm(message, { label, show });
@@ -398,7 +441,13 @@
       if (r.mode === 'swarm') return runSwarm(message, { label: label || 'AUTO', show, reason: r.reason });
       if (r.mode === 'team') return runTeam(message, { label: label || 'AUTO', show, reason: r.reason });
       if (r.mode === 'routine') return addRoutine(message, show);
-      return run(message, { provider: r.engine, workspace: r.workspace, fresh, label, show, routed: r });
+      // Only Claude and Codex can look at pictures.
+      if (images.length && !['claude', 'codex'].includes(r.engine)) { r.engine = 'claude'; r.reason = (r.reason ? r.reason + '; ' : '') + 'Claude reads the image'; }
+      return run(message, { provider: r.engine, workspace: r.workspace, fresh, label, show, routed: r, images });
+    }
+    if (images.length && !['claude', 'codex'].includes(provider)) {
+      sys(`${provider.charAt(0).toUpperCase() + provider.slice(1)} cannot see pictures, so Claude shall look at this one.`);
+      provider = 'claude';
     }
     const sessKey = workspace === 'code' ? provider + ':code' : provider;
     const runStart = Date.now();
@@ -430,7 +479,7 @@
       const res = await fetch('/api/chat', {
         method: 'POST', signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
-        body: JSON.stringify({ provider, message, workspace, label: label || show || message, sessionId: fresh ? null : state.sessions[sessKey] }),
+        body: JSON.stringify({ provider, message, workspace, images, label: label || show || message, sessionId: fresh ? null : state.sessions[sessKey] }),
       });
       if (!res.ok || !res.body) {
         const err = await res.json().catch(() => ({}));
@@ -494,11 +543,11 @@
     $('#send').hidden = false; $('#stop').hidden = true;
     setCore(hadError ? 'error' : 'idle');
     const reply = finalText || text;
-    const next = hadError && !aborted && !reply.trim() && state.status?.autoFallback !== false && !message.startsWith('/') ? fallbackFor(provider, workspace, [...tried, provider]) : null;
+    const next = hadError && !aborted && !reply.trim() && state.status?.autoFallback !== false && !message.startsWith('/') ? fallbackFor(provider, workspace, [...tried, provider], images) : null;
     if (next) {
       sys(`${provider.charAt(0).toUpperCase() + provider.slice(1)} could not oblige; handing the matter to ${next.charAt(0).toUpperCase() + next.slice(1)}.`);
       await loadStatus();
-      return run(message, { provider: next, fresh: true, label, show, workspace, routed: { reason: `${provider} failed, so ${next} took over` }, tried: [...tried, provider] });
+      return run(message, { provider: next, fresh: true, label, show, workspace, images, routed: { reason: `${provider} failed, so ${next} took over` }, tried: [...tried, provider] });
     }
     if (hadError) { state.convo = false; setTimeout(() => setCore('idle'), 2500); resumeWake(); }
     else {
@@ -724,6 +773,15 @@
       if (!res.ok) throw new Error(d.error || res.statusText);
       state.attachment = d;
       const a = $('#attachment');
+      if (d.kind === 'image') {
+        const url = URL.createObjectURL(file);
+        a.innerHTML = `<img class="att-thumb" src="${url}" alt=""><b>${esc(d.name)}</b><em>image</em><button type="button" class="mini" title="Remove">Remove</button>`;
+        a.hidden = false;
+        $('button', a).onclick = clearAttachment;
+        $('#cmd').placeholder = 'What shall I do with this image? (e.g. “what is this?”, “build this design”)';
+        $('#cmd').focus();
+        return;
+      }
       a.innerHTML = `<span class="att-ico">✒</span><b>${esc(d.name)}</b><em>${d.words ? d.words.toLocaleString('en-GB') + ' words · ' + d.paragraphs + ' paragraphs' : 'PDF, read by Claude'}</em><button type="button" class="mini" title="Remove">Remove</button>`;
       a.hidden = false;
       $('button', a).onclick = clearAttachment;
@@ -793,6 +851,14 @@
     state.busy = false; $('#send').hidden = false; scroll();
     (spoken ? speak(spoken) : Promise.resolve()).then(resumeWake);
   }
+  // Paste a screenshot straight into the command line.
+  $('#cmd').addEventListener('paste', (e) => {
+    const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith('image/'));
+    if (!f) return;
+    e.preventDefault();
+    const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+    uploadDoc(new File([f], f.name && f.name !== 'image.png' ? f.name : `screenshot-${Date.now()}.${ext}`, { type: f.type }));
+  });
   $('#doc-input').addEventListener('change', (e) => { uploadDoc(e.target.files[0]); e.target.value = ''; });
   const studyPanel = $('.console-panel');
   ['dragenter', 'dragover'].forEach((ev) => studyPanel.addEventListener(ev, (e) => {
@@ -808,11 +874,45 @@
   addEventListener('dragover', (e) => e.preventDefault());
   addEventListener('drop', (e) => { if (!studyPanel.contains(e.target)) e.preventDefault(); });
 
+  // ↑ / ↓ recall earlier commands, like a terminal.
+  state.cmdHist = store.get('cmdHist', []); state.histPos = -1;
+  $('#cmd').addEventListener('keydown', (e) => {
+    if ((e.key !== 'ArrowUp' && e.key !== 'ArrowDown') || !state.cmdHist.length) return;
+    const el = $('#cmd');
+    if (e.key === 'ArrowUp' && state.histPos === -1 && el.value) return; // do not clobber a draft
+    e.preventDefault();
+    state.histPos = e.key === 'ArrowUp' ? Math.min(state.cmdHist.length - 1, state.histPos + 1) : state.histPos - 1;
+    el.value = state.histPos < 0 ? '' : state.cmdHist[state.cmdHist.length - 1 - state.histPos];
+    if (state.histPos < 0) state.histPos = -1;
+  });
+  function showHelp() {
+    addMsg('sys help', '', md([
+      '**At your service. A few things I can do, sir:**',
+      '- **Ask anything.** ✦ Auto picks the right mind: Claude, Codex, Gemini or Grok, the ⚜ Council for weighty decisions, or the ⚒ Team to build an app.',
+      '- **Build programs:** “build me a budgeting app”. Find them in ⚒ The Workshop to try, package or publish.',
+      '- **Documents and pictures:** drop a .docx/PDF to have it checked and corrected; drop or paste a screenshot (⌘V) and ask about it.',
+      '- **Remember:** “remember that I prefer morning meetings”. See it under *The Butler\'s Book → Memory*.',
+      '- **Routines:** “every weekday at 8:30 give me the market news”. Listed under *Routines*.',
+      '- **Calendar and music:** “what\'s on tomorrow?”, “book lunch with Sam Friday at 1”, “play some jazz”.',
+      '- **Roll Call** checks every engine is signed in; **Ledger** shows who did the work.',
+      '',
+      'Keys: **⌘K** focus · **⌘J** speak · **↑/↓** previous commands · **Esc** stop · say **“Jarvis…”** with the wake word on.',
+    ].join('\n')));
+  }
+
   $('#cmd-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const v = $('#cmd').value;
     $('#cmd').value = '';
+    if (v.trim()) { state.cmdHist = [...state.cmdHist.filter((x) => x !== v.trim()), v.trim()].slice(-50); store.set('cmdHist', state.cmdHist); }
+    state.histPos = -1;
+    if (/^\s*(help|\?|what can you do\??)\s*$/i.test(v) && !state.attachment) return showHelp();
     const wantsFix = /\b(correct|fix|apply|repair|proofread)\b/i.test(v);
+    if (state.attachment?.kind === 'image') {
+      if (state.busy) return toast('Still working on the last request', true);
+      const att = state.attachment; clearAttachment();
+      return run(v.trim() || 'What is in this image? Describe it briefly and tell me anything useful.', { images: [att.id], show: `${v.trim() || 'What is in this image?'}  🖼 ${att.name}` });
+    }
     if (state.attachment) {
       if (state.busy) return toast('Still working on the last request', true);
       // "correct it" with a fresh upload goes straight to the red pen; anything else is a review.
@@ -1329,9 +1429,11 @@
     $('#boot').classList.add('gone');
     $('#greeting').textContent = greetingText();
     const st = s && s.stats;
-    sys(`${greetingText()} ${st ? `You have ${st.openTasks} matter${st.openTasks === 1 ? '' : 's'} pending and ${st.inbox ? st.inbox + ' item' + (st.inbox === 1 ? '' : 's') + ' in the post' : 'nothing in the post'}${st.dailyNote ? '.' : '. Today\'s page has not been written; Daily Brief will see to it.'}` : ''}`);
-    sys('Type, or touch the watch to speak. I can plan your day, keep your notes, look into anything, or build what you need in the workshop.');
-    if (state.sessions[state.provider]) sys(`Continuing previous ${state.provider} session. Press NEW SESSION to start fresh.`);
+    const restored = restoreConsole();
+    const greet = (t) => addMsg('sys greet', '', esc(t));
+    greet(`${greetingText()} ${st ? `You have ${st.openTasks} matter${st.openTasks === 1 ? '' : 's'} pending and ${st.inbox ? st.inbox + ' item' + (st.inbox === 1 ? '' : 's') + ' in the post' : 'nothing in the post'}${st.dailyNote ? '.' : '. Today\'s page has not been written; Daily Brief will see to it.'}` : ''}`);
+    if (!restored) greet('Type, or touch the watch to speak. I can plan your day, keep your notes, look into anything, or build what you need in the workshop. Type “help” for the full list.');
+    if (state.sessions[state.provider]) greet(`Continuing previous ${state.provider} session. Press NEW SESSION to start fresh.`);
     $('#cmd').focus();
     setInterval(() => { if (!state.busy) { loadTasks(); loadStatus(); } }, 30000);
     setInterval(() => { if (!state.busy) { loadHealth(); loadAgenda(); } }, 5 * 60000);

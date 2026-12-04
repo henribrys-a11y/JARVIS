@@ -153,13 +153,14 @@
           <button id="voice-toggle" class="mini" title="Spoken replies">Voice: on</button>
           <button id="wake-toggle" class="mini" title="Always listen for “Jarvis…” (uses your browser's speech recognition)">Wake word: off</button>
           <button id="undo" class="mini" hidden title="Undo the files changed by the last AI run">Undo</button>
+          <button id="keep-convo" class="mini" title="Save this conversation as a note in your inbox">Keep</button>
           <button id="new-session" class="mini" title="Start a fresh conversation">New Conversation</button>
         </span>
       </div>
       <div id="console" class="console"></div>
       <div id="attachment" hidden></div>
-      <input type="file" id="doc-input" accept=".docx,.doc,.rtf,.odt,.txt,.md,.html,.htm,.pdf" hidden>
-      <div id="drop-hint">Drop the document here, sir</div>
+      <input type="file" id="doc-input" accept=".docx,.doc,.rtf,.odt,.txt,.md,.html,.htm,.pdf,.png,.jpg,.jpeg,.gif,.webp,.heic" hidden>
+      <div id="drop-hint">Drop the document or picture here, sir</div>
       <form id="cmd-form" autocomplete="off">
         <div class="provider-switch" role="tablist">
           <button type="button" data-p="auto" class="auto-btn" title="JARVIS picks the best engine, the swarm, or the coding workspace for each request">✦ Auto</button>

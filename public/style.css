@@ -434,3 +434,6 @@ table.ledger i.ok { color: var(--cyan); } table.ledger i.bad { color: var(--red)
 .list.routines span { display: flex; gap: 4px; flex-shrink: 0; }
 .pill.resting i { background: var(--amber) !important; box-shadow: none !important; }
 .pill.resting b { color: var(--amber); }
+.msg.restored { opacity: .62; }
+.msg.divider { text-align: center; font-style: italic; opacity: .55; font-size: 12px; }
+#attachment .att-thumb { height: 34px; width: auto; max-width: 60px; object-fit: cover; border: 1px solid var(--cyan-faint); }
