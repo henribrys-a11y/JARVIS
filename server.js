@@ -2127,13 +2127,24 @@ function readBody(req) {
   });
 }
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json' };
+const CSP = [
+  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  'font-src https://fonts.gstatic.com', "img-src 'self' data: blob:", "connect-src 'self'", "media-src 'self' blob:",
+  "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
+].join('; ');
 async function serveStatic(req, res, urlPath) {
   const rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.slice(1));
   const abs = path.resolve(PUBLIC, rel);
   if (!abs.startsWith(PUBLIC + path.sep)) return sendJson(res, 403, { error: 'forbidden' });
   try {
     const data = await fsp.readFile(abs);
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(abs)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    // Defence in depth: even if an AI reply smuggled markup past the renderer, no script from
+    // anywhere but this server can run in the HUD.
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(abs)] || 'application/octet-stream', 'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+      ...(path.extname(abs) === '.html' ? { 'Content-Security-Policy': CSP } : {}),
+    });
     res.end(data);
   } catch (_) { sendJson(res, 404, { error: 'not found' }); }
 }
