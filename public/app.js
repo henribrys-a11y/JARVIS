@@ -471,7 +471,8 @@
     const toolsEl = $('.tools', box), out = $('.md', box);
     if (routed) toolsEl.innerHTML = `<div class="tool route"><b>Why</b>${esc(routed.reason || '')}${workspace === 'code' ? ' · working in the workshop' : ''}</div>`;
     let text = '', finalText = '', sawText = false, hadError = false, newParagraph = false, aborted = false;
-    const render = () => { out.innerHTML = md(text) || '<span class="thinking-dots">working</span>'; scroll(); };
+    const voiceStream = workspace === 'code' ? null : speechStream(); // code jobs narrate too much to read live
+    const render = () => { out.innerHTML = md(text) || '<span class="thinking-dots">working</span>'; scroll(); if (voiceStream) voiceStream.feed(text); };
 
     const ctrl = new AbortController();
     state.abort = ctrl;
@@ -503,7 +504,7 @@
         }
       }
     } catch (e) {
-      if (e.name === 'AbortError') { aborted = true; sys('Request aborted.'); }
+      if (e.name === 'AbortError') { aborted = true; stopSpeaking(); sys('Request aborted.'); }
       else { hadError = true; addMsg('err', '', esc(e.message)); }
     }
 
@@ -542,6 +543,7 @@
     state.busy = false; state.abort = null;
     $('#send').hidden = false; $('#stop').hidden = true;
     setCore(hadError ? 'error' : 'idle');
+    if (voiceStream && voiceStream.used && !hadError && !aborted) setCore('speaking');
     const reply = finalText || text;
     const next = hadError && !aborted && !reply.trim() && state.status?.autoFallback !== false && !message.startsWith('/') ? fallbackFor(provider, workspace, [...tried, provider], images) : null;
     if (next) {
@@ -554,7 +556,7 @@
       // In a debrief, keep the conversation going hands-free while JARVIS is asking questions.
       const asking = state.convo && /\?\s*$/.test(plain(reply));
       if (state.convo && !asking) state.convo = false;
-      (reply ? speak(reply) : Promise.resolve()).then(() => {
+      (voiceStream && voiceStream.used ? voiceStream.finish(reply) : reply ? speak(reply) : Promise.resolve()).then(() => {
         if (asking && state.convo && !state.busy && !listening) toggleMic(); else resumeWake();
       });
       if (workspace === 'code') offerWorkshop(runStart);
@@ -1053,6 +1055,54 @@
       return browserSpeak(t);
     }
     if (token === speakToken) { stopMeter(); if (!state.busy) setCore('idle'); }
+  }
+
+  // Speak a reply while it is still streaming in: each finished sentence is sent to the voice
+  // engine at once and played in order. Returns null when the neural voice is not in use.
+  function speechStream() {
+    if (!state.voice || voiceCfg().engine === 'browser' || state.voiceId === 'browser' || !audio()) return null;
+    const token = speakToken;
+    const LIMIT = 900;
+    let done = 0, total = 0, started = false, playing = Promise.resolve();
+    const enqueue = (text) => {
+      for (const chunk of chunkText(text)) {
+        const buf = fetchVoice(chunk); buf.catch(() => {});
+        playing = playing.then(async () => {
+          if (token !== speakToken) return;
+          let b; try { b = await buf; } catch (_) { return; }
+          if (token !== speakToken) return;
+          await new Promise((resolve) => {
+            const src = actx.createBufferSource();
+            src.buffer = b; src.connect(chain.input);
+            src.onended = resolve; currentSrc = src;
+            if (!started) { started = true; setCore('speaking'); startMeter(); }
+            src.start();
+          });
+        });
+      }
+    };
+    return {
+      get used() { return done > 0; },
+      feed(full) {
+        if (token !== speakToken || total >= LIMIT) return;
+        if ((full.match(/```/g) || []).length % 2) return; // inside a code block: wait for it to close
+        if (/\[[^\]]*$|\]\([^)]*$/.test(full)) return; // half-written link
+        const rest = plain(full).slice(done);
+        // Speak up to the last finished sentence (one followed by a space or new line).
+        const re = /[.!?]["')\]]*\s/g; let end = -1, mm;
+        while ((mm = re.exec(rest))) end = mm.index + mm[0].length;
+        if (end < 0 || rest.slice(0, end).trim().length < 60) return; // wait for a decent phrase
+        enqueue(rest.slice(0, end).trim()); done += end; total += end;
+      },
+      finish(full) {
+        if (token === speakToken) {
+          const rest = plain(full).slice(done).trim();
+          if (total >= LIMIT) enqueue('The full details are on screen, sir.');
+          else if (rest) enqueue(rest.length + total > LIMIT ? rest.slice(0, LIMIT - total).replace(/[^.!?]*$/, '') + ' The full details are on screen, sir.' : rest);
+        }
+        return playing.then(() => { if (token === speakToken) { stopMeter(); if (!state.busy) setCore('idle'); } });
+      },
+    };
   }
 
   let bVoice = null;

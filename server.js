@@ -90,6 +90,7 @@ function loadConfig() {
     routinesFolder: c.routinesFolder || 'Resources/Routines',
     autoFallback: c.autoFallback !== false,
     mailWatch: c.mailWatch !== false,
+    uploadKeepDays: Math.max(1, Number(c.uploadKeepDays || 30)),
   };
 }
 let CFG = loadConfig();
@@ -2261,6 +2262,28 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------- housekeeping
+// Uploads older than uploadKeepDays are deleted; the log is rotated when it passes 5 MB.
+function housekeeping() {
+  const keepMs = CFG.uploadKeepDays * 86400000;
+  let removed = 0;
+  try {
+    for (const f of fs.readdirSync(UPLOAD_DIR)) {
+      const p = path.join(UPLOAD_DIR, f);
+      try { const st = fs.statSync(p); if (st.isFile() && Date.now() - st.mtimeMs > keepMs) { fs.unlinkSync(p); removed++; } } catch (_) {}
+    }
+  } catch (_) {}
+  const logFile = path.join(ROOT, 'logs', 'jarvis.log');
+  try {
+    if (fs.statSync(logFile).size > 5 * 1024 * 1024) {
+      fs.copyFileSync(logFile, logFile + '.1');
+      fs.truncateSync(logFile, 0); // launchd keeps the file open, so truncate rather than rename
+      log('Log rotated (old log in logs/jarvis.log.1)');
+    }
+  } catch (_) {}
+  if (removed) log(`Housekeeping: removed ${removed} upload file${removed === 1 ? '' : 's'} older than ${CFG.uploadKeepDays} days`);
+}
+
 function log(msg) { console.log(`\x1b[36m[JARVIS ${new Date().toLocaleTimeString('en-GB')}]\x1b[0m ${msg}`); }
 
 // Previews of web projects run on their own port, a separate browser origin, so a project's
@@ -2284,6 +2307,8 @@ server.listen(PORT, '127.0.0.1', () => {
   agenda.schedule();
   setInterval(() => alerts.check().catch((e) => log('Alert check failed: ' + e.message)), 30000);
   setInterval(() => routines.check().catch((e) => log('Routine check failed: ' + e.message)), 30000);
+  setTimeout(housekeeping, 20000);
+  setInterval(housekeeping, 6 * 3600000);
   if (CFG.vaultSnapshots && fs.existsSync(CFG.vault)) snap.commit('JARVIS started').catch((e) => log('Vault history unavailable: ' + e.message));
   console.log('\n\x1b[36m   J.A.R.V.I.S. online\x1b[0m');
   console.log(`   HUD:    ${url}`);
