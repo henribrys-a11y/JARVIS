@@ -15,6 +15,8 @@ Manage the service with `~/JARVIS/bin/jarvis`:
 | `bin/jarvis stop` / `start` | Stop or start it |
 | `bin/jarvis status` / `logs` | Check it's running / follow `logs/jarvis.log` |
 | `bin/jarvis uninstall` | Remove the login service |
+| `bin/jarvis doctor` | Ask every AI engine to answer and show who is signed in |
+| `bin/jarvis update` | Update Claude Code, Codex, Antigravity (Gemini) and Grok, then restart |
 
 Without the service: `cd ~/JARVIS && node server.js --open` (Ctrl+C to stop).
 

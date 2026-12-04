@@ -3,6 +3,8 @@
 #   jarvis install    start JARVIS now and at every login (restarts it if it crashes)
 #   jarvis uninstall  remove the login service
 #   jarvis start | stop | restart | status | logs | open
+#   jarvis doctor     ask every AI engine to answer, and show who is signed in
+#   jarvis update     update the four AI command-line tools, then restart JARVIS
 set -u
 ROOT="${0:A:h:h}"
 LABEL="local.jarvis.server"
@@ -51,5 +53,19 @@ EOF
     lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1 && echo "Listening on http://localhost:$PORT" || echo "Not listening on port $PORT" ;;
   logs)    tail -n 60 -f "$ROOT/logs/jarvis.log" ;;
   open)    open "http://localhost:$PORT" ;;
-  *) echo "Usage: $0 install|uninstall|start|stop|restart|status|logs|open"; exit 2 ;;
+  doctor)
+    echo "Calling the roll (up to 2 minutes)…"
+    curl -s -m 150 -X POST -H 'X-Jarvis: 1' -H 'Content-Type: application/json' -d '{}' "http://localhost:$PORT/api/doctor" \
+      | /usr/bin/python3 -c 'import json,sys
+d=json.load(sys.stdin)
+for p,r in d["results"].items():
+    print("  %-7s %s" % (p, "present (%.1fs)" % (r["ms"]/1000) if r["ok"] else "ABSENT  " + r["error"]))' \
+      || echo "JARVIS is not answering on port $PORT." ;;
+  update)
+    export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+    echo "Updating Claude Code and Antigravity (Homebrew)…"; brew upgrade --cask claude-code antigravity-cli 2>&1 | tail -3
+    echo "Updating Codex and Grok (npm)…"; npm install -g @openai/codex@latest @xai-official/grok@latest 2>&1 | tail -2
+    for b in claude codex agy grok; do printf '  %-7s %s\n' "$b" "$($b --version 2>/dev/null | head -1)"; done
+    loaded && launchctl kickstart -k "$DOMAIN/$LABEL" && echo "JARVIS restarted with the new versions." ;;
+  *) echo "Usage: $0 install|uninstall|start|stop|restart|status|logs|open|doctor|update"; exit 2 ;;
 esac
