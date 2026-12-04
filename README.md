@@ -58,6 +58,7 @@ Both tools run **inside your vault folder**, so they read and follow `CLAUDE.md`
 - **Wake word**: **WAKE: ON** keeps the mic listening for "Jarvis, …". It pauses while JARVIS works or speaks. Note: in Chrome, browser speech recognition sends mic audio to Google while it listens.
 - **Vault health**: inbox count, unlinked notes, due/overdue tasks and your daily-note streak. Click a gauge for details.
 - **Undo**: JARVIS snapshots the vault before and after every AI run. **↺ UNDO** (in the console header, or under a reply) puts back exactly the files that run changed. Files you edited again since are left alone. The history lives in `~/JARVIS/.vault-history`, not in your vault.
+- **Email and Drive**: Claude can search and read your Gmail and write *drafts* (never send, reply, forward or delete: you send from Gmail yourself), and read Google Drive. The morning briefing includes important unread email. During the hourly calendar check JARVIS also picks out unread emails that need you (people, deadlines, money; not newsletters) and lists them under **Correspondence** in the left panel, with an alert for new ones. Click one to have it summarised with a suggested reply. Turn the watch off with `"mailWatch": false`.
 - **Memory**: JARVIS keeps lasting facts and preferences in `_AI/JARVIS Memory.md` in your vault, and every engine sees them. Say "remember that I prefer morning meetings", or type a fact under **The Butler's Book → Memory**; click × to forget one. You can edit the note yourself. It never stores passwords or codes.
 - **Routines**: say or type something like "every weekday at 8:30 give me the market news" and JARVIS adds a routine (to `routines` in `config.json`). At that time it runs the prompt on the right engine, files the answer in `Resources/Routines/`, sends a notification and announces it. **Butler's Book → Routines** lists them, with **Run**, pause (Ⅱ) and remove (×). A routine missed while the Mac slept still runs within 90 minutes.
 - **Roll Call and Ledger**: **Roll Call** asks every engine for a one-word reply and shows who is signed in (and how fast). **Ledger** counts runs per engine today and this week, average time, failures and a 7-day chart. If an engine fails twice in a row, AUTO rests it for 20 minutes (its pill shows *resting*).
@@ -117,6 +118,7 @@ Replies are spoken by **Kokoro**, a free neural voice model that runs entirely o
 | `memoryFile` | Note holding JARVIS's memory (default `_AI/JARVIS Memory.md`) |
 | `routines` | Scheduled prompts: `[{ "name", "at": "08:30", "days": "daily"\|"weekdays"\|"weekends"\|"mon,fri", "prompt", "engine", "enabled" }]` |
 | `routinesFolder` | Where routine answers are filed (default `Resources/Routines`) |
+| `mailWatch` | Look for important unread email during the calendar check (default `true`) |
 | `autoFallback` | Retry a failed request on the next engine (default `true`) |
 | `calendarToolPrefix` | Name prefix of your Google Calendar connector's tools |
 

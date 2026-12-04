@@ -1180,7 +1180,22 @@
 
   // ------------------------------------------------------------ agenda
   function fmtTime(iso) { return new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); }
+  function renderMail(list) {
+    const ul = $('#mail');
+    $('#mail-head').hidden = ul.hidden = !list || !list.length;
+    if (!list || !list.length) return;
+    $('#mail-count').textContent = `${list.length} worth reading`;
+    ul.innerHTML = '';
+    for (const m of list) {
+      const li = document.createElement('li');
+      li.title = 'Click: JARVIS reads the thread, summarises it and suggests a reply';
+      li.innerHTML = `<span class="m-ico">✉</span><span><span class="a-title">${esc(m.from)}</span><span class="t-meta">${esc(m.subject)}${m.why ? ' · ' + esc(m.why) : ''}</span></span>`;
+      li.onclick = () => run(`Open the Gmail thread${m.id ? ` with id ${m.id}` : ''} from ${m.from} with the subject "${m.subject}" (use get_thread, or search_threads to find it). Summarise it in three lines and tell me whether it needs a reply. If it does, suggest a short reply and offer to save it as a draft. Do not send anything.`, { provider: 'claude', fresh: true, label: 'CORRESPONDENCE', show: `✉ ${m.from}: ${m.subject}` });
+      ul.appendChild(li);
+    }
+  }
   function renderAgenda(a) {
+    renderMail(a.mail);
     const ul = $('#agenda');
     $('#agenda-refresh').classList.toggle('spin', !!a.refreshing);
     $('#agenda-age').textContent = a.fetchedAt ? ago(a.fetchedAt).toUpperCase() : '—';
@@ -1378,9 +1393,9 @@
     es.addEventListener('notice', (e) => { try { sys(JSON.parse(e.data).message); } catch (_) {} });
     es.addEventListener('alert', (e) => {
       let a; try { a = JSON.parse(e.data); } catch (_) { return; }
+      if (a.kind === 'routine') return; // the routine card (below) shows and speaks it
       addMsg('alert', '', '⚠ ' + esc(a.text));
       toast('⚠ ' + a.text);
-      if (a.kind === 'routine') return; // the routine card below speaks for itself
       if (!state.busy && !listening) { pauseWake(); speak(a.speak || a.text).then(resumeWake); }
     });
     es.addEventListener('routine', (e) => {
