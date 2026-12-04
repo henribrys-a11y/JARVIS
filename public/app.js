@@ -1132,7 +1132,7 @@
   let wakeRec = null, wakeWanted = false, wakeHold = false;
   function setWakeBtn() {
     const b = $('#wake-toggle');
-    b.textContent = 'Wake word: ' + (state.wake ? 'on' : 'off');
+    b.textContent = 'Wake: ' + (state.wake ? 'on' : 'off');
     b.classList.toggle('active', state.wake);
   }
   function startWake() {

@@ -437,3 +437,11 @@ table.ledger i.ok { color: var(--cyan); } table.ledger i.bad { color: var(--red)
 .msg.restored { opacity: .62; }
 .msg.divider { text-align: center; font-style: italic; opacity: .55; font-size: 12px; }
 #attachment .att-thumb { height: 34px; width: auto; max-width: 60px; object-fit: cover; border: 1px solid var(--cyan-faint); }
+/* keep the right column readable now it holds more */
+.right { overflow-y: auto; overflow-x: hidden; }
+.right .list.notes { min-height: 170px; }
+.book { max-height: 200px; }
+.book .list { flex: none; min-height: 0; }
+.console-panel .panel-head { gap: 8px; }
+.console-panel .head-actions { flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; }
+.head-actions .mini { white-space: nowrap; }
