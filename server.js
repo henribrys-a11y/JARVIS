@@ -91,6 +91,7 @@ function loadConfig() {
     autoFallback: c.autoFallback !== false,
     mailWatch: c.mailWatch !== false,
     uploadKeepDays: Math.max(1, Number(c.uploadKeepDays || 30)),
+    deliverablesFolder: path.resolve(expand(c.deliverablesFolder || path.join(home, 'Documents', 'JARVIS Deliverables'))),
     reviewTimeoutMinutes: Number(c.reviewTimeoutMinutes || 12),
     stallMinutes: Number(c.stallMinutes || 12),
   };
@@ -541,6 +542,18 @@ function persona(ws = 'vault') {
     `Your replies appear in a small console panel and may be read aloud: lead with the answer, keep it short (a few sentences or a tight list), use simple markdown, no tables unless asked.`,
     `When you change files, say in one line which notes you created or edited.`,
     ...memoryLines(ws),
+    ...(ws === 'deliver' ? [
+      `DELIVERABLES MODE: your working directory is a fresh folder made for this task on ${CFG.userName}'s Mac. Everything you make goes in it, as finished files he can open, print, send or share.`,
+      'Work out every deliverable the task needs (he may list them, or say "everything I need"), then make each one completely. Think like a professional assistant: if a job needs a cover letter, a CV and a checklist, make all three.',
+      `- Word and PDF: write the content in Markdown (headings with #, lists, tables), then run \`${DOCMAKER} <file>.md --docx --pdf\` to produce a styled .docx and .pdf. Keep the .md only if it is useful.`,
+      `- Spreadsheets (.xlsx), slide decks (.pptx) or custom Word layouts: write a short Python script and run it with \`${TOOLS_PY}\`, which has openpyxl, python-pptx and python-docx. Delete the script afterwards unless he would want it.`,
+      '- Shareable apps, games, tools or sites: build them in their own subfolder as one self-contained index.html (inline CSS and JS, no server or keys needed) with a README.md, and test them.',
+      '- Plain data: .csv. Images you make: .png or .svg.',
+      '- Name files clearly for the recipient, e.g. "Cover Letter - Acme.docx", "Budget 2027.xlsx". Use British English. Never put passwords, keys or private paths in the files.',
+      '- Check your work: open or re-read what you produced, fix errors, and make sure every file is really there.',
+      '- Finally write "00 Contents.md" listing each file with one line on what it is and who it is for.',
+      'Reply with a short list of the files you made (file name: what it is), nothing else. Keep the content itself out of the reply.',
+    ] : []),
     ...(ws === 'code' ? [
       `CODE MODE: your working directory is ${CFG.codeWorkspace}, ${CFG.userName}'s folder for software projects (not the vault).`,
       'Build exactly what he asks, completely: create a new kebab-case subfolder per project unless he is continuing an existing one,',
@@ -1069,14 +1082,23 @@ function summarizeInput(name, input = {}) {
   return '';
 }
 
+const isBuild = (ws) => ws === 'code' || ws === 'deliver';
+const DOCMAKER = path.join(ROOT, 'bin', 'docmaker');
+const TOOLS_PY = path.join(ROOT, 'tools', '.venv', 'bin', 'python');
+// Deliverables jobs: the coding toolbox plus the document makers and the read-only connectors.
+function deliverTools() {
+  return [...new Set([...CFG.codeTools, `Bash(${DOCMAKER}:*)`, `Bash(${TOOLS_PY}:*)`, 'Bash(zip:*)', 'Bash(textutil:*)', 'Bash(sips:*)',
+    ...CFG.claudeAllowedTools.filter((t) => t.startsWith('mcp__') && !/create_event|create_draft|update_draft/.test(t))])];
+}
+
 function buildClaude(message, sessionId, ws = 'vault') {
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-    '--permission-mode', ws === 'code' ? 'acceptEdits' : CFG.claudePermissionMode,
+    '--permission-mode', isBuild(ws) ? 'acceptEdits' : CFG.claudePermissionMode,
     '--append-system-prompt', persona(ws)];
   if (CFG.claudeModel) args.push('--model', CFG.claudeModel);
   if (sessionId) args.push('--resume', sessionId);
   args.push('--add-dir', UPLOAD_DIR);
-  args.push('--allowedTools', ...(ws === 'code' ? CFG.codeTools : CFG.claudeAllowedTools));
+  args.push('--allowedTools', ...(ws === 'deliver' ? deliverTools() : ws === 'code' ? CFG.codeTools : CFG.claudeAllowedTools));
   args.push('--', message);
   return { bin: BIN.claude, args };
 }
@@ -1086,8 +1108,8 @@ function buildCodex(message, sessionId, ws = 'vault') {
   const prompt = sessionId ? `[Now: ${nowStamp()}]\n${message}` : `${persona(ws)}\n\n---\nRequest from ${CFG.userName}:\n${message}`;
   const model = CFG.codexModel ? ['-m', CFG.codexModel] : [];
   // In code mode Codex may write the project folder and reach the network (npm/pip installs).
-  const sandbox = ws === 'code' ? 'workspace-write' : CFG.codexSandbox;
-  const net = ws === 'code' ? ['-c', 'sandbox_workspace_write.network_access=true'] : [];
+  const sandbox = isBuild(ws) ? 'workspace-write' : CFG.codexSandbox;
+  const net = isBuild(ws) ? ['-c', 'sandbox_workspace_write.network_access=true'] : [];
   const args = sessionId
     ? ['exec', 'resume', '--json', '--skip-git-repo-check', '-c', `sandbox_mode="${sandbox}"`, ...net, ...model, sessionId, '--', prompt]
     : ['exec', '--json', '--skip-git-repo-check', '-s', sandbox, ...net, ...model, '--', prompt];
@@ -1095,7 +1117,7 @@ function buildCodex(message, sessionId, ws = 'vault') {
 }
 
 function geminiMode(ws) {
-  if (ws === 'code') return 'accept-edits';
+  if (isBuild(ws)) return 'accept-edits';
   return 'accept-edits'; // agy's "plan" mode writes a plan and waits for approval, which hangs headless runs
 }
 // agy can't ask permission headless, so pre-approve the same safe commands Claude gets.
@@ -1110,8 +1132,8 @@ function agySettings(kind) {
 function buildGemini(message, sessionId, ws = 'vault', mode = null) {
   const prompt = sessionId
     ? `[Now: ${nowStamp()}]\n${message}`
-    : `${persona(ws)}\n${ws === 'code' ? '' : "The vault's rules are in CLAUDE.md: read and follow them."}\n\n---\nRequest from ${CFG.userName}:\n${message}`;
-  const args = ['--output-format', 'stream-json', '--mode', mode || geminiMode(ws), '--disable-slash-commands', '--settings', agySettings(ws)];
+    : `${persona(ws)}\n${isBuild(ws) ? '' : "The vault's rules are in CLAUDE.md: read and follow them."}\n\n---\nRequest from ${CFG.userName}:\n${message}`;
+  const args = ['--output-format', 'stream-json', '--mode', mode || geminiMode(ws), '--disable-slash-commands', '--settings', agySettings(isBuild(ws) ? 'code' : ws)];
   if (CFG.geminiModel) args.push('--model', CFG.geminiModel);
   if (sessionId) args.push('--conversation', sessionId);
   args.push('-p', prompt);
@@ -1154,8 +1176,8 @@ function geminiHandler(send) {
 // ---------------------------------------------------------------- Grok (official xAI CLI, SuperGrok / X Premium+ login)
 function buildGrok(message, sessionId, ws = 'vault') {
   const prompt = sessionId ? `[Now: ${nowStamp()}]\n${message}` : message;
-  const args = ['--output-format', 'streaming-json', '--permission-mode', ws === 'code' ? 'acceptEdits' : CFG.claudePermissionMode,
-    '--no-alt-screen', '--rules', `${persona(ws)}${ws === 'code' ? '' : "\nThe vault's rules are in CLAUDE.md: read and follow them."}`];
+  const args = ['--output-format', 'streaming-json', '--permission-mode', isBuild(ws) ? 'acceptEdits' : CFG.claudePermissionMode,
+    '--no-alt-screen', '--rules', `${persona(ws)}${isBuild(ws) ? '' : "\nThe vault's rules are in CLAUDE.md: read and follow them."}`];
   if (CFG.grokModel) args.push('--model', CFG.grokModel);
   if (sessionId) args.push('--resume', sessionId);
   args.push('-p', prompt);
@@ -1234,6 +1256,64 @@ function codexHandler(send) {
   };
 }
 
+// ---------------------------------------------------------------- deliverables
+const DELIVER_SKIP = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv']);
+function deliverFolder(existing, title) {
+  fs.mkdirSync(CFG.deliverablesFolder, { recursive: true });
+  if (typeof existing === 'string' && existing && !/[\\/]|^\./.test(existing)) {
+    const dir = path.join(CFG.deliverablesFolder, existing);
+    if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) return dir;
+  }
+  const words = String(title || 'Task').replace(/[^\p{L}\p{N}' -]+/gu, ' ').trim().split(/\s+/)
+    .filter((w) => !/^(please|can|could|you|make|me|create|write|give|i|need|a|an|the|for|and|to|of|with|everything)$/i.test(w)).slice(0, 6);
+  const base = `${today()} ${words.join(' ').replace(/^./, (c) => c.toUpperCase()) || 'Task'}`.slice(0, 80).trim();
+  let name = base, n = 2;
+  while (fs.existsSync(path.join(CFG.deliverablesFolder, name))) name = `${base} ${n++}`;
+  fs.mkdirSync(path.join(CFG.deliverablesFolder, name));
+  return path.join(CFG.deliverablesFolder, name);
+}
+function deliverPath(folder, file = '') {
+  if (typeof folder !== 'string' || !folder || /[\\/]|^\./.test(folder)) throw httpError(400, 'bad folder');
+  const root = path.join(CFG.deliverablesFolder, folder);
+  const abs = path.resolve(root, String(file || ''));
+  if (abs !== root && !abs.startsWith(root + path.sep)) throw httpError(400, 'bad file');
+  if (!fs.existsSync(abs)) throw httpError(404, 'not found');
+  return abs;
+}
+async function listDeliverables(folder) {
+  const root = deliverPath(folder);
+  const files = [];
+  async function walk(dir, depth) {
+    for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
+      if (e.name.startsWith('.') || DELIVER_SKIP.has(e.name)) continue;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (fs.existsSync(path.join(p, 'index.html'))) files.push({ path: path.relative(root, p), kind: 'app', size: 0 });
+        else if (depth < 3) await walk(p, depth + 1);
+      } else {
+        const st = await fsp.stat(p);
+        files.push({ path: path.relative(root, p), kind: path.extname(e.name).slice(1).toLowerCase(), size: st.size });
+      }
+    }
+  }
+  await walk(root, 0);
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return { folder, location: root, files };
+}
+async function deliverAction({ action, folder, file }) {
+  const abs = deliverPath(folder, file);
+  if (action === 'open') { spawn('/usr/bin/open', [abs], { stdio: 'ignore', detached: true }).unref(); return { ok: true }; }
+  if (action === 'reveal') { spawn('/usr/bin/open', file ? ['-R', abs] : [abs], { stdio: 'ignore', detached: true }).unref(); return { ok: true }; }
+  if (action === 'zip') {
+    const zip = path.join(CFG.deliverablesFolder, `${folder}.zip`);
+    try { fs.unlinkSync(zip); } catch (_) {}
+    await execFileP('/usr/bin/zip', ['-rqX', zip, folder, '-x', '*/node_modules/*', '*/.git/*', '*/.DS_Store', '*/__pycache__/*', '*/.env'], { cwd: CFG.deliverablesFolder });
+    spawn('/usr/bin/open', ['-R', zip], { stdio: 'ignore', detached: true }).unref();
+    return { ok: true, zip: path.basename(zip) };
+  }
+  throw httpError(400, 'unknown action');
+}
+
 // Engine processes working right now (chats here; swarm, team, routines and the doctor in runAgent).
 const activeChats = new Set();
 const busyCount = () => activeChats.size + runAgent.children.size;
@@ -1242,9 +1322,11 @@ async function handleChat(req, res, body) {
   const provider = PROVIDERS.includes(body.provider) ? body.provider : 'claude';
   const message = String(body.message || '').trim();
   const label = String(body.label || message).trim().slice(0, 100);
-  const ws = body.workspace === 'code' ? 'code' : 'vault';
-  const cwd = ws === 'code' ? CFG.codeWorkspace : CFG.vault;
-  const timeoutMin = ws === 'code' ? CFG.codeTimeoutMinutes : CFG.runTimeoutMinutes;
+  const ws = ['code', 'deliver'].includes(body.workspace) ? body.workspace : 'vault';
+  // Deliverables: a new dated folder per task, or the same one for a follow-up.
+  const deliverDir = ws === 'deliver' ? deliverFolder(body.folder, label || message) : null;
+  const cwd = ws === 'deliver' ? deliverDir : ws === 'code' ? CFG.codeWorkspace : CFG.vault;
+  const timeoutMin = isBuild(ws) ? CFG.codeTimeoutMinutes : CFG.runTimeoutMinutes;
   if (ws === 'code') fs.mkdirSync(CFG.codeWorkspace, { recursive: true });
   const sessionId = typeof body.sessionId === 'string' && /^[\w-]{6,80}$/.test(body.sessionId) ? body.sessionId : null;
   if (!message) return sendJson(res, 400, { error: 'empty message' });
@@ -1280,7 +1362,7 @@ async function handleChat(req, res, body) {
   }
   if (res.writableEnded || res.destroyed) return;
 
-  log(`${provider.toUpperCase()}${ws === 'code' ? ' [code]' : ''} ▸ ${message.slice(0, 80)}${sessionId ? `  (resume ${sessionId.slice(0, 8)})` : ''}`);
+  log(`${provider.toUpperCase()}${ws === 'code' ? ' [code]' : ws === 'deliver' ? ` [deliver: ${path.basename(deliverDir)}]` : ''} ▸ ${message.slice(0, 80)}${sessionId ? `  (resume ${sessionId.slice(0, 8)})` : ''}`);
   const child = spawn(bin, args, { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
   activeChats.add(child); child.on('close', () => activeChats.delete(child));
   let stderr = '';
@@ -1323,6 +1405,9 @@ async function handleChat(req, res, body) {
             }
           }
         } catch (e) { log('Snapshot failed: ' + e.message); }
+      }
+      if (deliverDir) {
+        try { send('deliverables', await listDeliverables(path.basename(deliverDir))); } catch (e) { log('Could not list deliverables: ' + e.message); }
       }
       send('done', { code });
       res.end();
@@ -1549,6 +1634,8 @@ const routines = {
 // vault task or a coding task. Obvious cases are decided instantly; the rest by a quick, cheap
 // Claude call. If that fails, a keyword fallback decides.
 const CODE_RE = /\b(code|coding|program|script|app|application|website|web ?site|web ?app|landing page|api|backend|frontend|function|bug|debug|refactor|compile|build me|build a|game|bot|extension|plugin|cli|tool that|python|javascript|typescript|react|node|swift|html|css|sql|database|repo|deploy)\b/i;
+// Asking for finished files (Word, PDF, slides, spreadsheets) or "everything I need" means a deliverables job.
+const DELIVER_RE = /\b(docx|word (doc|docs|document|documents|file|files)|pdfs?|power ?points?|pptx|slide ?decks?|slides|spreadsheets?|excel|xlsx|csv files?|everything (i|we) need|all the (documents|files|paperwork|materials)|(starter|application|launch|press|welcome|onboarding) (kit|pack)|full (pack|package|kit)|deliverables?|put (it|them|everything) in a folder)\b/i;
 const VAULT_RE = /\b(note|notes|vault|obsidian|inbox|daily|to-?do|task|calendar|meeting|event|schedule|remind|spotify|music|play|e-?mails?|mail|gmail|draft|drive)\b/i;
 
 function heuristicRoute(message, avail) {
@@ -1558,6 +1645,7 @@ function heuristicRoute(message, avail) {
   const named = m.match(/\b(?:ask|use|with|via)\s+(claude|codex|gemini|grok)\b/);
   if (named && avail.includes(named[1])) return { mode: 'single', engine: named[1], workspace: CODE_RE.test(m) ? 'code' : 'vault', reason: `you asked for ${named[1]}` };
   if (/\b(team|together|all (the )?(agents|ais|models) (to )?(build|make|code|work))/.test(m) && (CODE_RE.test(m) || mentionedProject(m))) return { mode: 'team', engine: pick('claude'), workspace: 'code', reason: 'you asked for the whole team' };
+  if (DELIVER_RE.test(m) && !/\b(review|check|proofread|correct)\b.*\b(this|my|attached)\b/.test(m)) return { mode: 'single', engine: pick('claude'), workspace: 'deliver', reason: 'finished files wanted, so a deliverables folder' };
   if (/\b(every|each)\s+(day|morning|evening|night|weekday|weekend|week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b/.test(m) && /\b(at|around|by)\s+\d|\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\b(morning|evening)\b/.test(m) && !CODE_RE.test(m)) return { mode: 'routine', engine: pick('claude'), workspace: 'vault', reason: 'a recurring task, so a routine' };
   if (/\b(swarm|all (the )?(models|ais)|second opinion|every model)\b/.test(m)) return { mode: 'swarm', engine: pick('claude'), workspace: 'vault', reason: 'you asked for every model' };
   return null;
@@ -1583,7 +1671,7 @@ async function routeRequest(message, last) {
   const words = message.split(/\s+/).filter(Boolean).length;
   const lastEngine = last && avail.includes(last.engine) ? last.engine : null;
   if (words <= 6 && lastEngine && /^(yes|yeah|yep|no|nope|ok(ay)?|sure|please|do it|go ahead|and|also|what about|how about|then|thanks?|thank you|perfect|great|more|again|try again|continue|carry on|keep going|why|really)\b/i.test(message.trim())) {
-    return { mode: 'single', engine: lastEngine, workspace: last.workspace === 'code' ? 'code' : 'vault', reason: 'a follow-up, so the same engine', by: 'rule' };
+    return { mode: 'single', engine: lastEngine, workspace: ['code', 'deliver'].includes(last.workspace) ? last.workspace : 'vault', reason: 'a follow-up, so the same engine', by: 'rule' };
   }
   if (words <= 4 && !CODE_RE.test(message)) {
     const k = keywordRoute(message, avail);
@@ -1600,10 +1688,11 @@ async function routeRequest(message, last) {
     'mode "swarm" = ask every engine and merge: only for important decisions, comparisons, predictions or fact checks. Never for coding, file edits, calendar, email or music.',
     'mode "team" = all engines build software together (one plans, one builds, others review, then fixes): use for building a NEW app, game, website or program of any real size. Use "single" with workspace "code" only for tiny scripts, quick fixes or changes to an existing project.',
     'mode "routine" = the user wants something done automatically on a schedule (every day/weekday/Monday at a time). Engine and workspace do not matter for it.',
+    'workspace "deliver" = the user wants finished files handed over (Word documents, PDFs, slides, spreadsheets, several documents, a pack or kit, or "everything I need" for a task), possibly with a shareable app among them. Use engine claude for it.',
     'workspace "code" = the user wants software built, run or changed (apps, scripts, websites, games, bots). Otherwise "vault" (notes, tasks, calendar, questions, research, music).',
     last && last.engine ? `Previous request went to ${last.engine} (${last.workspace}): "${String(last.message || '').slice(0, 160)}". If this is a follow-up, keep the same engine and workspace.` : '',
     `Request: """${message.slice(0, 1500)}"""`,
-    'Reply with JSON only: {"mode":"single"|"swarm"|"team"|"routine","engine":"<engine>","workspace":"vault"|"code","reason":"<max 8 words>"}',
+    'Reply with JSON only: {"mode":"single"|"swarm"|"team"|"routine","engine":"<engine>","workspace":"vault"|"code"|"deliver","reason":"<max 8 words>"}',
   ].filter(Boolean).join('\n');
   const args = ['-p', '--output-format', 'json', '--max-turns', '1', '--tools', '',
     ...(CFG.routerModel ? ['--model', CFG.routerModel] : []), '--', prompt];
@@ -1619,7 +1708,7 @@ async function routeRequest(message, last) {
     const r = JSON.parse(String(JSON.parse(out).result || '').match(/\{[\s\S]*\}/)[0]);
     const engine = avail.includes(r.engine) ? r.engine : (avail.includes('claude') ? 'claude' : avail[0]);
     const mode = r.mode === 'routine' ? 'routine' : (r.mode === 'swarm' || r.mode === 'team') && avail.length > 1 ? r.mode : 'single';
-    return { mode, engine, workspace: mode === 'team' || r.workspace === 'code' ? 'code' : 'vault', reason: String(r.reason || '').slice(0, 80), by: 'router' };
+    return { mode, engine, workspace: mode === 'team' ? 'code' : ['code', 'deliver'].includes(r.workspace) ? r.workspace : 'vault', reason: String(r.reason || '').slice(0, 80), by: 'router' };
   } catch (e) {
     log('Router fell back to keywords: ' + e.message);
     return { ...keywordRoute(message, avail), by: 'keywords' };
@@ -2289,6 +2378,13 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/health') return sendJson(res, 200, await vaultHealth());
     if (req.method === 'GET' && p === '/api/prompts') return sendJson(res, 200, await protocolPrompts());
     if (req.method === 'GET' && p === '/api/briefing') return sendJson(res, 200, { due: briefingDue() });
+    if (req.method === 'GET' && p === '/api/deliverables/list') {
+      let dirs = [];
+      try { dirs = (await fsp.readdir(CFG.deliverablesFolder, { withFileTypes: true })).filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name); } catch (_) {}
+      const withTime = dirs.map((d) => ({ folder: d, modified: fs.statSync(path.join(CFG.deliverablesFolder, d)).mtimeMs })).sort((a, b) => b.modified - a.modified).slice(0, 15);
+      return sendJson(res, 200, { location: CFG.deliverablesFolder, folders: withTime });
+    }
+    if (req.method === 'GET' && p === '/api/deliverables') return sendJson(res, 200, await listDeliverables(url.searchParams.get('folder')));
     if (req.method === 'GET' && p === '/api/busy') return sendJson(res, 200, { busy: busyCount() });
     if (req.method === 'GET' && p === '/api/memory') return sendJson(res, 200, { file: CFG.memoryFile, items: memory.items() });
     if (req.method === 'GET' && p === '/api/ledger') return sendJson(res, 200, ledger.view());
@@ -2316,7 +2412,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/route') {
         const r = await routeRequest(String(body.message || '').trim(), body.last || null);
-        log(`ROUTE ▸ ${r.mode === 'swarm' ? 'SWARM' : r.engine}${r.workspace === 'code' ? ' [code]' : ''} (${r.by}: ${r.reason})`);
+        log(`ROUTE ▸ ${r.mode === 'swarm' ? 'SWARM' : r.engine}${r.workspace !== 'vault' ? ` [${r.workspace}]` : ''} (${r.by}: ${r.reason})`);
         return sendJson(res, 200, r);
       }
       if (p === '/api/memory/add') return sendJson(res, 200, await memory.add(body.text));
@@ -2346,6 +2442,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/capture') return sendJson(res, 200, await quickCapture(body));
       if (p === '/api/transcript') return sendJson(res, 200, await saveTranscript(body));
       if (p === '/api/focus/log') return sendJson(res, 200, await logFocus(body));
+      if (p === '/api/deliver') return sendJson(res, 200, await deliverAction(body));
       if (p === '/api/tts') return handleTts(res, body);
     }
     sendJson(res, 404, { error: 'unknown endpoint' });

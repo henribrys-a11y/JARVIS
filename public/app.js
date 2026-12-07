@@ -342,6 +342,7 @@
   async function runSpecial(kind, label) {
     if (kind === 'review') { $('#doc-input').click(); return; }
     if (kind === 'workshop') return showWorkshop();
+    if (kind === 'deliverables') return showDeliverables();
     if (kind === 'focus') {
       if (state.focus) return endFocus(false);
       const a = prompt('Focus on what, and for how many minutes?  (e.g. “45 essay introduction”)', '25 ');
@@ -521,7 +522,11 @@
       sys(`${provider.charAt(0).toUpperCase() + provider.slice(1)} cannot see pictures, so Claude shall look at this one.`);
       provider = 'claude';
     }
-    const sessKey = workspace === 'code' ? provider + ':code' : provider;
+    const sessKey = workspace === 'vault' ? provider : `${provider}:${workspace}`;
+    // A new deliverables task gets a new folder and a fresh session; follow-ups keep both.
+    const followUp = /follow-up/.test(routed?.reason || '') || tried.length > 0;
+    if (workspace === 'deliver' && !followUp && !fresh) fresh = true;
+    const folder = workspace === 'deliver' && followUp ? state.deliverFolder : null;
     const runStart = Date.now();
     if (!state.status?.[provider]?.available) {
       const how = {
@@ -538,12 +543,12 @@
     setCore('thinking');
     if (!tried.length) addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()}${label ? ' · ' + esc(label) : ''}`, esc(show || message));
     const nice = provider.charAt(0).toUpperCase() + provider.slice(1);
-    const tag = (routed ? 'chose ' : 'via ') + nice + (workspace === 'code' ? ', in the workshop' : '');
+    const tag = (routed ? 'chose ' : 'via ') + nice + (workspace === 'code' ? ', in the workshop' : workspace === 'deliver' ? ', preparing your files' : '');
     const box = addMsg('ai', `J.A.R.V.I.S. <span class="tag">— ${tag}</span>`, '<div class="tools"></div><div class="md cursor"><span class="thinking-dots">thinking</span></div>');
     const toolsEl = $('.tools', box), out = $('.md', box);
-    if (routed) toolsEl.innerHTML = `<div class="tool route"><b>Why</b>${esc(routed.reason || '')}${workspace === 'code' ? ' · working in the workshop' : ''}</div>`;
+    if (routed) toolsEl.innerHTML = `<div class="tool route"><b>Why</b>${esc(routed.reason || '')}${workspace === 'code' ? ' · working in the workshop' : workspace === 'deliver' ? ' · everything goes into one folder for you' : ''}</div>`;
     let text = '', finalText = '', sawText = false, hadError = false, newParagraph = false, aborted = false;
-    const voiceStream = workspace === 'code' ? null : speechStream(); // code jobs narrate too much to read live
+    const voiceStream = workspace === 'vault' ? speechStream() : null; // code jobs narrate too much to read live
     const render = () => { out.innerHTML = md(text) || '<span class="thinking-dots">working</span>'; scroll(); if (voiceStream) voiceStream.feed(text); };
 
     const ctrl = new AbortController();
@@ -552,7 +557,7 @@
       const res = await fetch('/api/chat', {
         method: 'POST', signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
-        body: JSON.stringify({ provider, message, workspace, images, label: label || show || message, sessionId: fresh ? null : state.sessions[sessKey] }),
+        body: JSON.stringify({ provider, message, workspace, images, folder, label: label || show || message, sessionId: fresh ? null : state.sessions[sessKey] }),
       });
       if (!res.ok || !res.body) {
         const err = await res.json().catch(() => ({}));
@@ -599,6 +604,9 @@
         finalText = text;
         if (d.isError) { hadError = true; }
         if (d.denied && d.denied.length) addMsg('sys', '', 'Blocked for safety (not pre-approved): ' + esc([...new Set(d.denied)].join(', ')) + '. Add it to claudeExtraTools in config.json if you trust it.');
+      } else if (ev === 'deliverables') {
+        state.deliverFolder = d.folder;
+        box.appendChild(deliverCard(d)); scroll();
       } else if (ev === 'changes') {
         const c = document.createElement('div');
         c.className = 'changes';
@@ -713,6 +721,38 @@
   }
 
   // ------------------------------------------------------------ the workshop: try, package, share
+  const FILE_ICON = { docx: 'W', doc: 'W', pdf: 'PDF', xlsx: 'X', csv: 'CSV', pptx: 'P', md: 'MD', html: '◇', app: '▶', png: '▣', jpg: '▣', svg: '▣', zip: 'ZIP', txt: 'T' };
+  function deliverCard(d) {
+    const el = document.createElement('div');
+    el.className = 'deliverables';
+    const files = d.files.filter((f) => !/^00 Contents\.md$/i.test(f.path));
+    const kb = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+    el.innerHTML = `<div class="dv-head"><b>📁 ${esc(d.folder)}</b><em>${files.length} file${files.length === 1 ? '' : 's'} in ${esc(d.location.replace(/^\/Users\/[^/]+/, '~'))}</em></div>
+      <ul class="dv-files">${files.map((f, i) => `<li data-i="${i}" title="Open ${esc(f.path)}"><i class="dv-ico k-${esc(f.kind)}">${FILE_ICON[f.kind] || '•'}</i><span>${esc(f.path)}</span><small>${f.kind === 'app' ? 'app · open index.html' : kb(f.size)}</small></li>`).join('') || '<li class="empty">No files were made.</li>'}</ul>
+      <div class="dv-actions"><button class="mini" data-a="reveal">Open the folder</button><button class="mini" data-a="zip">⤓ Zip it all</button>${files.some((f) => /^00 Contents/i.test(f.path)) || d.files.some((f) => /^00 Contents/i.test(f.path)) ? '<button class="mini" data-a="contents">Contents</button>' : ''}</div>`;
+    $$('.dv-files li[data-i]', el).forEach((li) => li.onclick = () => {
+      const f = files[li.dataset.i];
+      post('/api/deliver', { action: 'open', folder: d.folder, file: f.kind === 'app' ? f.path + '/index.html' : f.path }).catch((e) => toast(e.message, true));
+    });
+    $$('.dv-actions button', el).forEach((b) => b.onclick = async () => {
+      try {
+        if (b.dataset.a === 'contents') return post('/api/deliver', { action: 'open', folder: d.folder, file: '00 Contents.md' });
+        const r = await post('/api/deliver', { action: b.dataset.a, folder: d.folder });
+        if (r.zip) toast(`Zipped: ${r.zip}`);
+      } catch (e) { toast(e.message, true); }
+    });
+    return el;
+  }
+  async function showDeliverables() {
+    let r; try { r = await api('/api/deliverables/list'); } catch (e) { return toast(e.message, true); }
+    if (!r.folders.length) return sys(`No deliverables yet. Ask for finished files, e.g. “make me a CV, a cover letter and an interview prep sheet as Word and PDF”. They go into ${r.location.replace(/^\/Users\/[^/]+/, '~')}.`);
+    const d = addMsg('sys', '', `<b>Your deliverables</b> (newest first), in ${esc(r.location.replace(/^\/Users\/[^/]+/, '~'))}:<ul class="dv-folders">${r.folders.map((f, i) => `<li><a href="#" data-i="${i}">📁 ${esc(f.folder)}</a> <small>${ago(f.modified)}</small></li>`).join('')}</ul>`);
+    $$('a[data-i]', d).forEach((a) => a.onclick = async (e) => {
+      e.preventDefault();
+      try { const list = await api('/api/deliverables?folder=' + encodeURIComponent(r.folders[a.dataset.i].folder)); state.deliverFolder = list.folder; con.appendChild(deliverCard(list)); scroll(); } catch (err) { toast(err.message, true); }
+    });
+  }
+
   async function offerWorkshop(since) {
     let list;
     try { list = await api('/api/projects'); } catch (_) { return; }

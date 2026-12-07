@@ -1,0 +1,300 @@
+#!/Users/henribrys/JARVIS/tools/.venv/bin/python
+"""docmaker: turn Markdown or HTML into finished documents.
+
+  docmaker report.md --docx --pdf          -> report.docx, report.pdf (and report.html with --html)
+  docmaker page.html --pdf                 -> page.pdf
+  docmaker report.md --all                 -> .docx, .pdf and .html
+
+Word files get real Word styles (Title/Heading 1-6, bullet and numbered lists, tables),
+so the navigation pane and tables of contents work. PDFs are printed by Chrome from the
+same styled HTML, with page numbers.
+"""
+import argparse, html, os, re, subprocess, sys, tempfile
+from html.parser import HTMLParser
+
+import markdown
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Pt, RGBColor, Inches
+
+CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+CSS = """
+@page { size: A4; margin: 22mm 20mm 22mm 20mm; }
+html { -webkit-print-color-adjust: exact; }
+body { font-family: 'Georgia', 'Times New Roman', serif; font-size: 11pt; line-height: 1.5; color: #1d2230; max-width: 760px; margin: 2em auto; padding: 0 1em; }
+@media print { body { margin: 0; max-width: none; padding: 0; } }
+h1, h2, h3, h4 { font-family: 'Helvetica Neue', Arial, sans-serif; color: #1f2a44; line-height: 1.25; page-break-after: avoid; }
+h1 { font-size: 22pt; border-bottom: 2px solid #1f2a44; padding-bottom: 6px; margin-top: 0; }
+h2 { font-size: 15pt; margin-top: 1.6em; border-bottom: 1px solid #c9ccd6; padding-bottom: 3px; }
+h3 { font-size: 12.5pt; margin-top: 1.3em; }
+table { border-collapse: collapse; width: 100%; margin: 1em 0; font-size: 10pt; page-break-inside: avoid; }
+th, td { border: 1px solid #b8bccb; padding: 5px 8px; text-align: left; vertical-align: top; }
+th { background: #eef0f5; }
+code { font-family: Menlo, monospace; font-size: 9.5pt; background: #f1f2f6; padding: 1px 4px; }
+pre { background: #f1f2f6; padding: 10px; overflow: auto; font-size: 9pt; page-break-inside: avoid; }
+blockquote { border-left: 3px solid #1f2a44; margin: 1em 0; padding: 0.2em 1em; color: #444; }
+img { max-width: 100%; }
+hr { border: 0; border-top: 1px solid #c9ccd6; margin: 2em 0; }
+"""
+
+
+def fix_list_indent(text):
+    """Python-Markdown wants 4 spaces per nested list level; AIs often write 2 or 3."""
+    out = []
+    for line in text.split("\n"):
+        m = re.match(r"^( {2,})([-*+]|\d+[.)])\s", line)
+        if m:
+            level = max(1, (len(m.group(1)) + 2) // 4)
+            line = "    " * level + line.lstrip(" ")
+        out.append(line)
+    return "\n".join(out)
+
+
+def md_to_html(text, title):
+    text = fix_list_indent(text)
+    body = markdown.markdown(text, extensions=["tables", "fenced_code", "sane_lists", "attr_list", "toc"])
+    return f'<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><title>{html.escape(title)}</title><style>{CSS}</style></head><body>\n{body}\n</body></html>'
+
+
+def html_to_pdf(html_path, pdf_path):
+    if not os.path.exists(CHROME):
+        sys.exit("docmaker: Google Chrome is needed to make PDFs.")
+    with tempfile.TemporaryDirectory() as prof:
+        subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--no-first-run",
+                        f"--user-data-dir={prof}", f"--print-to-pdf={pdf_path}", "file://" + os.path.abspath(html_path)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    if not os.path.exists(pdf_path):
+        sys.exit("docmaker: PDF conversion failed.")
+
+
+class DocxBuilder(HTMLParser):
+    """A small HTML walker that writes python-docx with proper Word styles."""
+
+    def __init__(self, doc, base_dir):
+        super().__init__(convert_charrefs=True)
+        self.doc, self.base = doc, base_dir
+        self.p = None
+        self.fmt = {"b": 0, "i": 0, "code": 0, "a": 0}
+        self.lists = []          # stack of 'ul' / 'ol'
+        self.pre = False
+        self.quote = 0
+        self.table = None        # list of rows, each row a list of (text, is_header)
+        self.cell = None
+        self.first_h1 = True
+
+    # paragraphs ---------------------------------------------------------------
+    def new_par(self, style=None):
+        self.p = self.doc.add_paragraph(style=style)
+        if self.quote and not style:
+            self.p.paragraph_format.left_indent = Inches(0.4)
+        return self.p
+
+    def text(self, t):
+        if self.cell is not None:
+            self.cell[0] += t
+            return
+        if not self.pre:
+            t = re.sub(r"\s+", " ", t)
+            if self.p is None:
+                if not t.strip():
+                    return
+                self.new_par()
+        elif self.p is None:
+            self.new_par()
+        run = self.p.add_run(t)
+        run.bold = bool(self.fmt["b"]) or None
+        run.italic = bool(self.fmt["i"] or self.quote) or None
+        if self.fmt["code"] or self.pre:
+            run.font.name = "Menlo"
+            run.font.size = Pt(9.5)
+        if self.fmt["a"]:
+            run.font.color.rgb = RGBColor(0x1F, 0x4E, 0x99)
+            run.underline = True
+
+    # tags ---------------------------------------------------------------------
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            level = int(tag[1])
+            if level == 1 and self.first_h1:
+                style = "Title"
+                self.first_h1 = False
+                self.titled = True
+            else:
+                # Under a Title, ## is Word's Heading 1, ### Heading 2, and so on.
+                style = f"Heading {max(1, min(level - (1 if getattr(self, 'titled', False) else 0), 6))}"
+            self.new_par(style)
+        elif tag == "p":
+            if self.lists and self.p is not None and self.p.style.name.startswith("List"):
+                return  # loose list item: stay in the bullet paragraph
+            self.new_par()
+        elif tag in ("strong", "b"):
+            self.fmt["b"] += 1
+        elif tag in ("em", "i"):
+            self.fmt["i"] += 1
+        elif tag == "code":
+            self.fmt["code"] += 1
+        elif tag == "a":
+            self.fmt["a"] += 1
+        elif tag in ("ul", "ol"):
+            self.lists.append(tag)
+            self.p = None
+        elif tag == "li":
+            depth = min(len(self.lists), 3)
+            kind = "List Number" if self.lists and self.lists[-1] == "ol" else "List Bullet"
+            style = kind if depth == 1 else f"{kind} {depth}"
+            try:
+                self.new_par(style)
+            except KeyError:
+                self.new_par(kind)
+        elif tag == "pre":
+            self.pre = True
+            self.new_par()
+        elif tag == "blockquote":
+            self.quote += 1
+        elif tag == "br":
+            if self.p is not None:
+                self.p.add_run().add_break()
+        elif tag == "hr":
+            self.p = self.doc.add_paragraph()
+            self.p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            self.p.add_run("⁂")
+            self.p = None
+        elif tag == "table":
+            self.table = []
+        elif tag == "tr" and self.table is not None:
+            self.table.append([])
+        elif tag in ("td", "th") and self.table is not None:
+            self.cell = ["", tag == "th"]
+        elif tag == "img":
+            src = a.get("src", "")
+            path = src if os.path.isabs(src) else os.path.join(self.base, src)
+            if os.path.exists(path):
+                try:
+                    self.doc.add_picture(path, width=Inches(6))
+                except Exception:
+                    pass
+            self.p = None
+
+    def handle_endtag(self, tag):
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li"):
+            self.p = None
+        elif tag in ("strong", "b"):
+            self.fmt["b"] -= 1
+        elif tag in ("em", "i"):
+            self.fmt["i"] -= 1
+        elif tag == "code":
+            self.fmt["code"] -= 1
+        elif tag == "a":
+            self.fmt["a"] -= 1
+        elif tag in ("ul", "ol"):
+            if self.lists:
+                self.lists.pop()
+            self.p = None
+        elif tag == "pre":
+            self.pre = False
+            self.p = None
+        elif tag == "blockquote":
+            self.quote -= 1
+            self.p = None
+        elif tag in ("td", "th") and self.cell is not None and self.table:
+            self.table[-1].append((self.cell[0].strip(), self.cell[1]))
+            self.cell = None
+        elif tag == "table" and self.table is not None:
+            rows = [r for r in self.table if r]
+            if rows:
+                cols = max(len(r) for r in rows)
+                t = self.doc.add_table(rows=len(rows), cols=cols)
+                t.style = "Table Grid"
+                for i, r in enumerate(rows):
+                    for j, (txt, head) in enumerate(r):
+                        c = t.cell(i, j)
+                        c.text = ""
+                        run = c.paragraphs[0].add_run(txt)
+                        if head:
+                            run.bold = True
+                            shade = OxmlElement("w:shd")
+                            shade.set(qn("w:val"), "clear")
+                            shade.set(qn("w:fill"), "EEF0F5")
+                            c._tc.get_or_add_tcPr().append(shade)
+            self.table = None
+            self.p = None
+
+    def handle_data(self, data):
+        if self.table is not None and self.cell is None:
+            return  # whitespace between cells
+        self.text(data)
+
+
+def html_to_docx(html_text, docx_path, base_dir, title):
+    doc = Document()
+    st = doc.styles["Normal"]
+    st.font.name = "Georgia"
+    st.font.size = Pt(11)
+    for s in ("Title", "Heading 1", "Heading 2", "Heading 3"):
+        doc.styles[s].font.color.rgb = RGBColor(0x1F, 0x2A, 0x44)
+    for section in doc.sections:
+        section.left_margin = section.right_margin = Inches(0.9)
+    doc.core_properties.title = title
+    doc.core_properties.author = "J.A.R.V.I.S."
+    body = re.search(r"<body[^>]*>([\s\S]*)</body>", html_text, re.I)
+    b = DocxBuilder(doc, base_dir)
+    b.feed(re.sub(r"<(script|style)[\s\S]*?</\1>", "", body.group(1) if body else html_text, flags=re.I))
+    doc.save(docx_path)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Turn Markdown or HTML into .docx / .pdf / .html")
+    ap.add_argument("files", nargs="+")
+    ap.add_argument("--docx", action="store_true")
+    ap.add_argument("--pdf", action="store_true")
+    ap.add_argument("--html", action="store_true", help="keep a styled .html copy")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--title", default="")
+    o = ap.parse_args()
+    if o.all:
+        o.docx = o.pdf = o.html = True
+    if not (o.docx or o.pdf or o.html):
+        o.docx = o.pdf = True
+    for f in o.files:
+        src = os.path.abspath(f)
+        base, ext = os.path.splitext(src)
+        text = open(src, encoding="utf-8").read()
+        title = o.title or (re.search(r"^#\s+(.+)$", text, re.M) or re.search(r"<title>(.*?)</title>", text, re.I) or [None, os.path.basename(base)])[1]
+        if ext.lower() in (".md", ".markdown", ".txt"):
+            page = md_to_html(text, title)
+        else:
+            page = text if "<style" in text.lower() else text.replace("</head>", f"<style>{CSS}</style></head>", 1)
+        made = []
+        html_path = base + ".html"
+        temp_html = None
+        if o.html or o.pdf:
+            if o.html or ext.lower() not in (".html", ".htm"):
+                target = html_path if o.html else None
+                if target is None:
+                    fd, temp_html = tempfile.mkstemp(suffix=".html", dir=os.path.dirname(src))
+                    os.close(fd)
+                    target = temp_html
+                open(target, "w", encoding="utf-8").write(page)
+                render = target
+            else:
+                render = src
+            if o.html:
+                made.append(html_path)
+            if o.pdf:
+                html_to_pdf(render, base + ".pdf")
+                made.append(base + ".pdf")
+            if temp_html:
+                os.remove(temp_html)
+        if o.docx:
+            html_to_docx(page, base + ".docx", os.path.dirname(src), title)
+            made.append(base + ".docx")
+        for m in made:
+            print(m)
+
+
+if __name__ == "__main__":
+    main()
