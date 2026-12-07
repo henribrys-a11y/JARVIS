@@ -1324,7 +1324,7 @@ async function deliverAction({ action, folder, file }) {
   if (action === 'zip') {
     const zip = path.join(CFG.deliverablesFolder, `${folder}.zip`);
     try { fs.unlinkSync(zip); } catch (_) {}
-    await execFileP('/usr/bin/zip', ['-rqX', zip, folder, '-x', '*/node_modules/*', '*/.git/*', '*/.DS_Store', '*/__pycache__/*', '*/.env'], { cwd: CFG.deliverablesFolder });
+    await execFileP('/usr/bin/zip', ['-rqX', zip, folder, '-x', '*/node_modules/*', '*/.git/*', '*/.DS_Store', '*/__pycache__/*', '*/.env', '*/.work/*'], { cwd: CFG.deliverablesFolder });
     spawn('/usr/bin/open', ['-R', zip], { stdio: 'ignore', detached: true }).unref();
     return { ok: true, zip: path.basename(zip) };
   }
