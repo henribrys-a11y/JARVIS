@@ -550,7 +550,8 @@ function persona(ws = 'vault') {
       '- Shareable apps, games, tools or sites: build them in their own subfolder as one self-contained index.html (inline CSS and JS, no server or keys needed) with a README.md, and test them.',
       '- Plain data: .csv. Images you make: .png or .svg.',
       '- Name files clearly for the recipient, e.g. "Cover Letter - Acme.docx", "Budget 2027.xlsx". Use British English. Never put passwords, keys or private paths in the files.',
-      '- Check your work: open or re-read what you produced, fix errors, and make sure every file is really there.',
+      '- Check your work: re-read what you produced and fix errors. To see how a PDF, slide deck or Word file looks, run `qlmanage -t -s 1000 -o .work "<file>"` and read the PNG it makes. Make sure every file is really there.',
+      '- Run one shell command per call (no ;, && or | chains: they are blocked). Never delete files: put scripts and drafts in the ".work" subfolder (or leave them, JARVIS tidies up).',
       '- Finally write "00 Contents.md" listing each file with one line on what it is and who it is for.',
       'Reply with a short list of the files you made (file name: what it is), nothing else. Keep the content itself out of the reply.',
     ] : []),
@@ -1087,7 +1088,7 @@ const DOCMAKER = path.join(ROOT, 'bin', 'docmaker');
 const TOOLS_PY = path.join(ROOT, 'tools', '.venv', 'bin', 'python');
 // Deliverables jobs: the coding toolbox plus the document makers and the read-only connectors.
 function deliverTools() {
-  return [...new Set([...CFG.codeTools, `Bash(${DOCMAKER}:*)`, `Bash(${TOOLS_PY}:*)`, 'Bash(zip:*)', 'Bash(textutil:*)', 'Bash(sips:*)',
+  return [...new Set([...CFG.codeTools, `Bash(${DOCMAKER}:*)`, `Bash(${TOOLS_PY}:*)`, 'Bash(zip:*)', 'Bash(textutil:*)', 'Bash(sips:*)', 'Bash(qlmanage:*)',
     ...CFG.claudeAllowedTools.filter((t) => t.startsWith('mcp__') && !/create_event|create_draft|update_draft/.test(t))])];
 }
 
@@ -1280,6 +1281,22 @@ function deliverPath(folder, file = '') {
   if (!fs.existsSync(abs)) throw httpError(404, 'not found');
   return abs;
 }
+// After a deliverables run: scripts and the Markdown sources of finished documents move into a
+// hidden ".work" folder, so the main folder holds only what the user needs.
+async function tidyDeliverables(dir) {
+  const names = await fsp.readdir(dir);
+  const has = new Set(names.map((n) => n.toLowerCase()));
+  const moves = names.filter((n) => {
+    const ext = path.extname(n).toLowerCase(), base = n.slice(0, -ext.length).toLowerCase();
+    if (/^00 contents\.md$/i.test(n)) return false;
+    if (['.py', '.sh', '.js'].includes(ext) && !has.has('index.html')) return true;
+    if (['.md', '.html'].includes(ext) && (has.has(base + '.docx') || has.has(base + '.pdf'))) return true;
+    return false;
+  });
+  if (!moves.length) return;
+  await fsp.mkdir(path.join(dir, '.work'), { recursive: true });
+  for (const n of moves) await fsp.rename(path.join(dir, n), path.join(dir, '.work', n)).catch(() => {});
+}
 async function listDeliverables(folder) {
   const root = deliverPath(folder);
   const files = [];
@@ -1407,7 +1424,7 @@ async function handleChat(req, res, body) {
         } catch (e) { log('Snapshot failed: ' + e.message); }
       }
       if (deliverDir) {
-        try { send('deliverables', await listDeliverables(path.basename(deliverDir))); } catch (e) { log('Could not list deliverables: ' + e.message); }
+        try { await tidyDeliverables(deliverDir); send('deliverables', await listDeliverables(path.basename(deliverDir))); } catch (e) { log('Could not list deliverables: ' + e.message); }
       }
       send('done', { code });
       res.end();

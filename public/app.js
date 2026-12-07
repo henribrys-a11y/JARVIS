@@ -1010,6 +1010,7 @@
     addMsg('sys help', '', md([
       '**At your service. A few things I can do, sir:**',
       '- **Ask anything.** ✦ Auto picks the right mind: Claude, Codex, Gemini or Grok, the ⚜ Council for weighty decisions, or the ⚒ Team to build an app.',
+      '- **Finished files:** “plan my Lisbon offsite and give me everything I need”: Word, PDF, spreadsheets, slides and shareable apps, all in one folder (see 📁 Deliverables).',
       '- **Build programs:** “build me a budgeting app”. Find them in ⚒ The Workshop to try, package or publish.',
       '- **Documents and pictures:** drop a .docx/PDF to have it checked and corrected; drop or paste a screenshot (⌘V) and ask about it.',
       '- **Remember:** “remember that I prefer morning meetings”. See it under *The Butler\'s Book → Memory*.',

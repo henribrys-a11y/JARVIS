@@ -38,6 +38,8 @@ pre { background: #f1f2f6; padding: 10px; overflow: auto; font-size: 9pt; page-b
 blockquote { border-left: 3px solid #1f2a44; margin: 1em 0; padding: 0.2em 1em; color: #444; }
 img { max-width: 100%; }
 hr { border: 0; border-top: 1px solid #c9ccd6; margin: 2em 0; }
+li.task { list-style: none; margin-left: -1.2em; }
+li.task::marker { content: ''; }
 """
 
 
@@ -55,7 +57,11 @@ def fix_list_indent(text):
 
 def md_to_html(text, title):
     text = fix_list_indent(text)
+    # Task lists: "- [ ] item" becomes a tick box instead of a bullet.
+    text = re.sub(r"^(\s*[-*+]\s+)\[ \]\s+", lambda m: m.group(1) + "☐ ", text, flags=re.M)
+    text = re.sub(r"^(\s*[-*+]\s+)\[[xX]\]\s+", lambda m: m.group(1) + "☑ ", text, flags=re.M)
     body = markdown.markdown(text, extensions=["tables", "fenced_code", "sane_lists", "attr_list", "toc"])
+    body = re.sub(r"<li>(\s*(?:<p>)?\s*[☐☑□])", r'<li class="task">\1', body)
     return f'<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><title>{html.escape(title)}</title><style>{CSS}</style></head><body>\n{body}\n</body></html>'
 
 
@@ -142,6 +148,9 @@ class DocxBuilder(HTMLParser):
         elif tag in ("ul", "ol"):
             self.lists.append(tag)
             self.p = None
+        elif tag == "li" and "task" in (a.get("class") or ""):
+            self.new_par()  # tick-box item: an indented line, no bullet
+            self.p.paragraph_format.left_indent = Inches(0.3 * min(len(self.lists), 3))
         elif tag == "li":
             depth = min(len(self.lists), 3)
             kind = "List Number" if self.lists and self.lists[-1] == "ol" else "List Bullet"

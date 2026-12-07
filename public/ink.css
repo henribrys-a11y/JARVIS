@@ -299,3 +299,4 @@ select.mini { background: rgba(252, 248, 238, .9); font-family: var(--body); fon
 table.ledger td { border-top-color: rgba(36, 44, 62, .15); }
 .ledger-bars span { background: rgba(36, 44, 62, .55); }
 table.ledger i.bad, .list.routines small.bad { color: #8b2b25; }
+.deliverables { background: rgba(255, 252, 244, .7); border-color: rgba(36, 44, 62, .45); } .dv-files li { border-bottom-color: rgba(36, 44, 62, .15); }
