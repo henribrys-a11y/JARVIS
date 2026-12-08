@@ -431,11 +431,16 @@
     try { const r = await post('/api/transcript', { markdown }); toast('Filed in the library, sir.'); sys(`Conversation kept as “${r.path.split('/').pop().replace(/\.md$/, '')}”.`); loadNotes(); }
     catch (e) { toast(e.message, true); }
   });
+  // Each conversation has an id; the server saves every exchange under it so JARVIS remembers it later.
+  const newConvoId = () => 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  state.convoId = store.get('convoId', null) || newConvoId(); store.set('convoId', state.convoId);
   $('#new-session').addEventListener('click', () => {
+    if (state.busy) return toast('Still working on the last request', true);
+    state.convoId = newConvoId(); store.set('convoId', state.convoId);
     state.sessions = {}; store.set('sessions', state.sessions);
     state.convo = false;
     $('#console').innerHTML = '';
-    sys('A fresh page, sir. I have set the previous conversation aside; your notes are untouched.');
+    sys('A fresh page, sir. The previous conversation is filed under The Butler\'s Book → Chats, and I shall remember it.');
   });
   function setVoiceBtn() { $('#voice-toggle').textContent = 'Voice: ' + (state.voice ? 'on' : 'off'); $('#voice-toggle').classList.toggle('active', state.voice); }
   $('#voice-toggle').addEventListener('click', () => {
@@ -557,7 +562,7 @@
       const res = await fetch('/api/chat', {
         method: 'POST', signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
-        body: JSON.stringify({ provider, message, workspace, images, folder, label: label || show || message, sessionId: fresh ? null : state.sessions[sessKey] }),
+        body: JSON.stringify({ provider, message, workspace, images, folder, label: label || show || message, shown: show || message, convoId: state.convoId, sessionId: fresh ? null : state.sessions[sessKey] }),
       });
       if (!res.ok || !res.body) {
         const err = await res.json().catch(() => ({}));
@@ -1450,6 +1455,44 @@
     if (state.book === 'memory') return loadMemory();
     if (state.book === 'ledger') return loadLedger();
     if (state.book === 'routines') return loadRoutines();
+    if (state.book === 'chats') return loadChats();
+  }
+  async function loadChats() {
+    let r; try { r = await api('/api/convos'); } catch (_) { return; }
+    const q = ($('#chat-filter').value || '').trim().toLowerCase();
+    const items = r.items.filter((c) => !q || (c.title + ' ' + (c.summary || '')).toLowerCase().includes(q));
+    const ul = $('#chat-list');
+    ul.innerHTML = items.length ? '' : `<li class="empty">${q ? 'No conversation matches.' : 'No conversations yet. Everything you discuss is kept here.'}</li>`;
+    for (const c of items.slice(0, 80)) {
+      const li = document.createElement('li');
+      li.className = c.id === state.convoId ? 'current' : '';
+      li.title = c.summary || c.title;
+      li.innerHTML = `<span class="mem-text"><b>${esc(c.title)}</b><small>${ago(c.updated)} · ${c.turns} exchange${c.turns === 1 ? '' : 's'}${c.id === state.convoId ? ' · current' : ''}</small>${c.summary ? `<em>${esc(c.summary)}</em>` : ''}</span><button class="mini x" title="Delete this conversation">×</button>`;
+      $('.mem-text', li).onclick = () => openChat(c.id);
+      $('button', li).onclick = async () => {
+        if (!confirm(`Delete the conversation “${c.title}”? JARVIS will no longer remember it.`)) return;
+        try { await post('/api/convos/delete', { id: c.id }); toast('Struck from the record, sir.'); } catch (e) { toast(e.message, true); }
+        loadChats();
+      };
+      ul.appendChild(li);
+    }
+  }
+  $('#chat-filter').addEventListener('input', () => loadChats());
+  async function openChat(id) {
+    if (state.busy) return toast('Still working on the last request', true);
+    let c; try { c = await api('/api/convo?id=' + encodeURIComponent(id)); } catch (e) { return toast(e.message, true); }
+    stopSpeaking();
+    state.convoId = c.id; store.set('convoId', c.id);
+    state.sessions = {}; store.set('sessions', state.sessions); // the engine is told this conversation afresh
+    state.convo = false;
+    con.innerHTML = '';
+    const me = (state.status?.user || 'YOU').toUpperCase();
+    for (const t of c.turns) {
+      if (t.role === 'user') addMsg('user restored', me, esc(t.text));
+      else addMsg('ai restored', `J.A.R.V.I.S. <span class="tag">— via ${esc(t.provider.charAt(0).toUpperCase() + t.provider.slice(1))}</span>`, `<div class="md">${md(t.text)}</div>`);
+    }
+    sys(`Resumed “${c.title}” from ${new Date(c.updated).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}. Carry on, sir; I remember all of it.`);
+    loadChats();
   }
   async function loadMemory() {
     let m; try { m = await api('/api/memory'); } catch (_) { return; }

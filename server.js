@@ -1098,7 +1098,7 @@ function buildClaude(message, sessionId, ws = 'vault') {
     '--append-system-prompt', persona(ws)];
   if (CFG.claudeModel) args.push('--model', CFG.claudeModel);
   if (sessionId) args.push('--resume', sessionId);
-  args.push('--add-dir', UPLOAD_DIR);
+  args.push('--add-dir', UPLOAD_DIR, '--add-dir', CONVO_DIR);
   args.push('--allowedTools', ...(ws === 'deliver' ? deliverTools() : ws === 'code' ? CFG.codeTools : CFG.claudeAllowedTools));
   args.push('--', message);
   return { bin: BIN.claude, args };
@@ -1346,6 +1346,7 @@ async function handleChat(req, res, body) {
   const timeoutMin = isBuild(ws) ? CFG.codeTimeoutMinutes : CFG.runTimeoutMinutes;
   if (ws === 'code') fs.mkdirSync(CFG.codeWorkspace, { recursive: true });
   const sessionId = typeof body.sessionId === 'string' && /^[\w-]{6,80}$/.test(body.sessionId) ? body.sessionId : null;
+  const convoId = convos.valid(body.convoId) ? body.convoId : null;
   if (!message) return sendJson(res, 400, { error: 'empty message' });
   const images = imagePaths(body.images);
   if (!BIN[provider]) {
@@ -1358,16 +1359,22 @@ async function handleChat(req, res, body) {
     'X-Accel-Buffering': 'no',
   });
   let sawError = false;
+  let replyText = '', replyBreak = false;
   const send = (event, data) => {
     if (event === 'error' || (event === 'result' && data && data.isError)) sawError = true;
+    if (event === 'text' && data && data.text) { if (replyBreak && replyText && !replyText.endsWith('\n\n')) replyText += '\n\n'; replyBreak = false; replyText += data.text; }
+    else if (event === 'tool' || event === 'turn') replyBreak = true;
+    else if (event === 'result' && data && data.text && !replyText) replyText = data.text;
     if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
   let calendarChanged = false;
   const onTool = (name) => { if (name.startsWith(CFG.calendarToolPrefix) && /create|update|delete|respond/.test(name)) calendarChanged = true; };
   // Codex takes images as attachments; the others are told where the file is and read it themselves.
-  const withImages = images.length && provider !== 'codex'
+  // A fresh engine session is told what was said before (this conversation and recent ones).
+  const recall = !sessionId && convoId && !message.startsWith('/') ? convos.recall(convoId) : '';
+  const withImages = recall + (images.length && provider !== 'codex'
     ? `${message}\n\n[${CFG.userName} attached ${images.length === 1 ? 'an image' : images.length + ' images'}: ${images.map((f) => `"${f}"`).join(', ')}. Open ${images.length === 1 ? 'it' : 'them'} with your file-reading tool and look carefully before answering.]`
-    : message;
+    : message);
   const { bin, args } = { claude: buildClaude, gemini: buildGemini, grok: buildGrok, codex: buildCodex }[provider](withImages, sessionId, ws);
   if (images.length && provider === 'codex') args.splice(args.indexOf('--'), 0, ...images.flatMap((f) => ['-i', f]));
   const handler = { claude: () => claudeHandler(send, onTool), gemini: () => geminiHandler(send), grok: () => grokHandler(send), codex: () => codexHandler(send) }[provider]();
@@ -1401,6 +1408,7 @@ async function handleChat(req, res, body) {
   const t0 = Date.now();
   child.on('close', (code, signal) => {
     finished = true;
+    if (convoId && gotResult && !sawError && replyText.trim()) convos.add(convoId, { provider, ws, user: (String(body.shown || '').trim().slice(0, 20000) || message) + (images.length ? ` [${images.length} image${images.length > 1 ? 's' : ''} attached]` : ''), reply: replyText.trim() });
     if (signal !== 'SIGTERM' || gotResult) ledger.add({ provider, mode: 'single', ws, ok: gotResult && code === 0 && !sawError, ms: Date.now() - t0 });
     clearInterval(heartbeat);
     clearTimeout(killer);
@@ -1476,6 +1484,111 @@ const memory = {
     lines.splice(i, 1);
     await fsp.writeFile(this.file(), lines.join('\n'));
     return { ok: true };
+  },
+};
+
+// ---------------------------------------------------------------- conversation memory
+// Every chat exchange is saved in .state/conversations (<id>.json for the HUD, <id>.md for the
+// engines to search). When an engine starts a fresh session, it is told what was said in this
+// conversation so far and given short summaries of recent ones, like a normal Claude chat.
+const CONVO_DIR = path.join(STATE_DIR, 'conversations');
+const convos = {
+  valid(id) { return typeof id === 'string' && /^[\w-]{6,64}$/.test(id); },
+  file(id, ext = 'json') { return path.join(CONVO_DIR, `${id}.${ext}`); },
+  get(id) {
+    if (!this.valid(id)) return null;
+    try { return JSON.parse(fs.readFileSync(this.file(id), 'utf8')); } catch (_) { return null; }
+  },
+  save(c) {
+    fs.mkdirSync(CONVO_DIR, { recursive: true });
+    fs.writeFileSync(this.file(c.id), JSON.stringify(c, null, 1));
+    const me = CFG.userName;
+    const md = [`# ${c.title}`, '', `Started ${new Date(c.created).toLocaleString('en-GB')} · last ${new Date(c.updated).toLocaleString('en-GB')}`, '',
+      ...(c.summary ? [`Summary: ${c.summary}`, ''] : []),
+      ...c.turns.map((t) => `## ${t.role === 'user' ? me : `JARVIS (${t.provider})`} · ${new Date(t.at).toLocaleString('en-GB')}\n\n${t.text}\n`)].join('\n');
+    fs.writeFileSync(this.file(c.id, 'md'), md);
+  },
+  // One finished exchange: what he said and what JARVIS answered.
+  add(id, { provider, ws, user, reply }) {
+    if (!this.valid(id) || !user || !reply) return;
+    try {
+      const now = Date.now();
+      const c = this.get(id) || { id, title: user.replace(/\s+/g, ' ').slice(0, 70), created: now, updated: now, summary: '', summarizedTurns: 0, turns: [] };
+      c.turns.push({ role: 'user', at: now, text: user.slice(0, 20000) }, { role: 'jarvis', at: now, provider, ws, text: reply.slice(0, 40000) });
+      c.updated = now;
+      this.save(c);
+    } catch (e) { log('Could not save conversation: ' + e.message); }
+  },
+  list(limit = 200) {
+    let names = [];
+    try { names = fs.readdirSync(CONVO_DIR).filter((f) => f.endsWith('.json')); } catch (_) {}
+    return names.map((f) => this.get(f.slice(0, -5))).filter(Boolean)
+      .sort((a, b) => b.updated - a.updated).slice(0, limit)
+      .map((c) => ({ id: c.id, title: c.title, summary: c.summary, created: c.created, updated: c.updated, turns: c.turns.length / 2 }));
+  },
+  remove(id) {
+    if (!this.valid(id)) throw httpError(400, 'bad id');
+    for (const ext of ['json', 'md']) { try { fs.unlinkSync(this.file(id, ext)); } catch (_) {} }
+    return { ok: true };
+  },
+  // Context for an engine that starts a new session inside conversation `id`.
+  recall(id) {
+    const out = [];
+    const c = this.get(id);
+    if (c && c.turns.length) {
+      let t = c.turns.map((x) => `${x.role === 'user' ? CFG.userName : 'You'}: ${x.text}`).join('\n\n');
+      if (t.length > 14000) t = '…' + t.slice(-14000);
+      out.push(`This conversation so far (continue it naturally; do not recap it):\n${t}`);
+    }
+    const since = Date.now() - 45 * 86400000;
+    const others = this.list(40).filter((x) => x.id !== id && x.updated > since).slice(0, 12);
+    if (others.length) {
+      out.push(`Earlier conversations with ${CFG.userName}, most recent first (use quietly when relevant; do not recite):\n` + others.map((x) => {
+        const when = new Date(x.updated).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+        return `- ${when} · ${x.title}${x.summary ? ` — ${x.summary}` : ''}`;
+      }).join('\n'));
+    }
+    if (out.length || this.list(1).length) {
+      out.push(`Full transcripts of all past conversations are in "${CONVO_DIR}" (one .md file each). When he refers to something discussed before that is not above, search them (grep) before saying you do not know.`);
+    }
+    return out.length ? `[Memory of past conversations]\n${out.join('\n\n')}\n[End of memory]\n\n` : '';
+  },
+  // Summarise conversations that have gone quiet, one at a time, with the quick model.
+  busy: false,
+  async summariseIdle() {
+    if (this.busy || !BIN.claude) return;
+    const quiet = Date.now() - 15 * 60000;
+    const todo = this.list(60).map((x) => this.get(x.id)).find((c) => c && c.updated < quiet && c.turns.length > (c.summarizedTurns || 0));
+    if (!todo) return;
+    this.busy = true;
+    try {
+      let t = todo.turns.map((x) => `${x.role === 'user' ? CFG.userName : 'JARVIS'}: ${x.text}`).join('\n\n');
+      if (t.length > 30000) t = t.slice(0, 8000) + '\n…\n' + t.slice(-22000);
+      const prompt = [
+        `Summarise this conversation between ${CFG.userName} and his assistant JARVIS so JARVIS can recall it later.`,
+        'Reply with JSON only: {"title":"<3-7 word topic>","summary":"<one or two sentences: what was discussed, decided, made or left to do; keep names, numbers and file names>"}',
+        '', t,
+      ].join('\n');
+      const args = ['-p', '--output-format', 'json', '--max-turns', '1', '--tools', '', ...(CFG.routerModel ? ['--model', CFG.routerModel] : []), '--', prompt];
+      const out = await new Promise((resolve, reject) => {
+        const child = spawn(BIN.claude, args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+        let o = '';
+        child.stdout.on('data', (d) => { o += d; });
+        child.on('error', reject);
+        const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('timed out')); }, 90000);
+        child.on('close', () => { clearTimeout(timer); resolve(o); });
+      });
+      const r = JSON.parse(String(JSON.parse(out).result || '').match(/\{[\s\S]*\}/)[0]);
+      const c = this.get(todo.id) || todo; // re-read in case a turn arrived meanwhile
+      if (r.title) c.title = String(r.title).slice(0, 80);
+      if (r.summary) c.summary = String(r.summary).slice(0, 600);
+      c.summarizedTurns = todo.turns.length;
+      this.save(c);
+      log(`Conversation summarised: ${c.title}`);
+    } catch (e) {
+      log('Could not summarise conversation: ' + e.message);
+      const c = this.get(todo.id); if (c) { c.summarizedTurns = todo.turns.length; this.save(c); } // do not retry forever
+    } finally { this.busy = false; }
   },
 };
 
@@ -2404,6 +2517,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/deliverables') return sendJson(res, 200, await listDeliverables(url.searchParams.get('folder')));
     if (req.method === 'GET' && p === '/api/busy') return sendJson(res, 200, { busy: busyCount() });
     if (req.method === 'GET' && p === '/api/memory') return sendJson(res, 200, { file: CFG.memoryFile, items: memory.items() });
+    if (req.method === 'GET' && p === '/api/convos') return sendJson(res, 200, { items: convos.list() });
+    if (req.method === 'GET' && p === '/api/convo') { const c = convos.get(url.searchParams.get('id')); return c ? sendJson(res, 200, c) : sendJson(res, 404, { error: 'no such conversation' }); }
     if (req.method === 'GET' && p === '/api/ledger') return sendJson(res, 200, ledger.view());
     if (req.method === 'GET' && p === '/api/routines') return sendJson(res, 200, routines.list());
     if (req.method === 'GET' && p === '/api/history') {
@@ -2415,6 +2530,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST') {
       const body = await readBody(req);
       if (p === '/api/chat') return await handleChat(req, res, body);
+      if (p === '/api/convos/delete') return sendJson(res, 200, convos.remove(body.id));
       if (p === '/api/swarm') return await handleSwarm(req, res, body);
       if (p === '/api/team') return await handleTeam(req, res, body);
       if (p === '/api/review') return sendJson(res, 200, await reviewPrompt(body));
@@ -2515,6 +2631,8 @@ server.listen(PORT, '127.0.0.1', () => {
   agenda.schedule();
   setInterval(() => alerts.check().catch((e) => log('Alert check failed: ' + e.message)), 30000);
   setInterval(() => routines.check().catch((e) => log('Routine check failed: ' + e.message)), 30000);
+  fs.mkdirSync(CONVO_DIR, { recursive: true });
+  setInterval(() => convos.summariseIdle(), 5 * 60000);
   setTimeout(housekeeping, 20000);
   setInterval(housekeeping, 6 * 3600000);
   if (CFG.vaultSnapshots && fs.existsSync(CFG.vault)) snap.commit('JARVIS started').catch((e) => log('Vault history unavailable: ' + e.message));

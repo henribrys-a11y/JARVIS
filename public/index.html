@@ -206,6 +206,7 @@
       <button data-book="memory" class="active" title="What JARVIS remembers about you">Memory</button>
       <button data-book="ledger" title="Which engines did the work, today and this week">Ledger</button>
       <button data-book="routines" title="Prompts JARVIS runs on a schedule (config.json → routines)">Routines</button>
+      <button data-book="chats" title="Past conversations: JARVIS remembers them; click one to carry on">Chats</button>
     </div>
     <div id="book-memory" class="book">
       <form id="mem-form" class="inline-form" autocomplete="off">
@@ -216,6 +217,10 @@
     </div>
     <div id="book-ledger" class="book" hidden></div>
     <div id="book-routines" class="book" hidden></div>
+    <div id="book-chats" class="book" hidden>
+      <input id="chat-filter" class="chat-filter" placeholder="Search past conversations…" autocomplete="off">
+      <ul id="chat-list" class="list mem chats"><li class="empty">No conversations yet.</li></ul>
+    </div>
 
     <div class="panel-head"><span>Memorandum</span><em>to the inbox</em></div>
     <form id="capture-form" autocomplete="off">

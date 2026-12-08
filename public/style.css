@@ -471,3 +471,12 @@ table.ledger i.ok { color: var(--cyan); } table.ledger i.bad { color: var(--red)
 .left { overflow-y: auto; overflow-x: hidden; }
 .left .list.agenda { flex: none; min-height: 60px; max-height: 190px; }
 .left #tasks { min-height: 130px; }
+
+/* Butler's Book → Chats: past conversations */
+.chat-filter { width: 100%; box-sizing: border-box; margin: 4px 0 6px; padding: 4px 6px; font: inherit; font-size: 13px; background: transparent; color: inherit; border: 1px solid currentColor; opacity: .8; }
+.list.chats { max-height: 260px; overflow-y: auto; }
+.list.chats .mem-text { cursor: pointer; display: flex; flex-direction: column; gap: 1px; }
+.list.chats .mem-text small { font-size: 11px; opacity: .6; }
+.list.chats .mem-text em { font-size: 12px; opacity: .75; }
+.list.chats li.current b { text-decoration: underline; }
+.list.chats .mem-text:hover b { text-decoration: underline; }
