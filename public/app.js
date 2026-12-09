@@ -662,10 +662,42 @@
     $('#send').hidden = true; $('#stop').hidden = false;
     setCore('thinking', 'The team assembles…');
     addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()} · TEAM${label ? ' · ' + esc(label) : ''}`, esc(show || message));
-    const box = addMsg('ai team', 'J.A.R.V.I.S. <span class="tag">— the whole staff at work</span>', `${reason ? `<div class="tool route"><b>Why</b>${esc(reason)}</div>` : ''}<div class="team-stages"></div><div class="swarm-final"><div class="who">The Result</div><div class="md cursor"><span class="thinking-dots">the architect is drawing up plans</span></div></div>`);
+    const box = addMsg('ai team', 'J.A.R.V.I.S. <span class="tag">— the whole staff at work</span>', `${reason ? `<div class="tool route"><b>Why</b>${esc(reason)}</div>` : ''}<div class="team-progress">Assembling the team…</div><div class="team-stages"></div><div class="swarm-final"><div class="who">The Result</div><div class="md cursor"><span class="thinking-dots">the architect is drawing up plans</span></div></div>`);
     const list = $('.team-stages', box), finalEl = $('.swarm-final .md', box);
     const cards = {};
     let result = null, hadError = false;
+    // Live progress: which stage, how long it has run, and how long since it last produced output.
+    const progEl = $('.team-progress', box), teamStart = Date.now();
+    let stopped = false;
+    const mmss = (ms) => { const t = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+    const mins = (ms) => Math.round(ms / 60000);
+    const order = () => $$('.agent-card.stage', list);
+    const addCard = (st, beforeId) => {
+      const c = document.createElement('div');
+      c.className = 'agent-card stage waiting' + (st.fallback ? ' fallback' : '');
+      c.innerHTML = `<div class="a-head"><i></i><b>${ROLE_ICON[st.role] || '•'} ${esc(st.role)}${st.fallback ? ' (stand-in)' : ''}</b><span class="who-eng">${esc(cap(st.agent))}</span><em>waiting</em></div><div class="a-tools"></div><div class="a-body md"></div>`;
+      c.text = ''; c.role = st.role; c.agent = st.agent; cards[st.id] = c;
+      const before = beforeId && cards[beforeId];
+      if (before) list.insertBefore(c, before); else list.appendChild(c);
+    };
+    const tick = () => {
+      const now = Date.now();
+      const all = order(), live = all.filter((c) => c.classList.contains('working'));
+      for (const c of live) {
+        const elapsed = now - c.startedAt, quiet = c.quietMs + (now - c.quietAt);
+        const stuck = c.stallMs && quiet > c.stallMs / 2;
+        c.classList.toggle('quiet', !!stuck);
+        $('em', c).textContent = stuck
+          ? `quiet for ${mmss(quiet)} · stopped if silent ${mins(c.stallMs)} min`
+          : `at work · ${mmss(elapsed)} of ${mins(c.limitMs)} min${quiet > 60000 ? ` · quiet ${mmss(quiet)}` : ''}`;
+      }
+      const done = all.filter((c) => c.classList.contains('ok') || c.classList.contains('failed')).length;
+      const cur = live.length ? live.map((c) => `${c.role} (${cap(c.agent)})`).join(', ') : done === all.length && all.length ? 'finishing' : 'starting';
+      const anyStuck = live.some((c) => c.classList.contains('quiet'));
+      progEl.className = 'team-progress' + (anyStuck ? ' warn' : '');
+      progEl.textContent = `Stage ${Math.min(done + 1, all.length || 1)} of ${all.length || '…'} · ${cur} · ${mmss(now - teamStart)} in total${anyStuck ? ' · no output lately, may be stuck' : ''}`;
+    };
+    const ticker = setInterval(tick, 1000);
     const ctrl = new AbortController();
     state.abort = ctrl;
     try {
@@ -685,21 +717,37 @@
           if (!ev || !line) continue;
           let d; try { d = JSON.parse(line); } catch (_) { continue; }
           if (ev === 'team') {
-            for (const st of d.stages) {
-              const c = document.createElement('div');
-              c.className = 'agent-card stage waiting';
-              c.innerHTML = `<div class="a-head"><i></i><b>${ROLE_ICON[st.role] || '•'} ${esc(st.role)}</b><span class="who-eng">${esc(st.agent.charAt(0).toUpperCase() + st.agent.slice(1))}</span><em>waiting</em></div><div class="a-tools"></div><div class="a-body md"></div>`;
-              c.text = ''; cards[st.id] = c; list.appendChild(c);
-            }
+            for (const st of d.stages) addCard(st);
+            tick();
+          } else if (ev === 'stage-add') {
+            addCard(d.stage, d.before); tick();
           } else if (ev === 'stage') {
             const c = cards[d.id]; if (!c) continue;
-            c.classList.remove('waiting', 'working'); c.classList.add(d.state === 'working' ? 'working' : d.state === 'done' ? 'ok' : 'failed');
-            $('em', c).textContent = { working: 'at work', done: 'done', failed: 'no answer' }[d.state] || d.state;
-            const role = $('b', c).textContent.slice(2);
-            if (d.state === 'working') setCore('thinking', { Architect: 'Drawing up plans…', Builder: 'Building…', Reviewer: 'Under review…', Lead: 'Final touches…' }[role] || 'Working…');
-            if (d.state === 'failed' && d.error && !c.text) $('.a-body', c).innerHTML = `<p class="a-err">${esc(String(d.error).slice(0, 200))}</p>`;
+            c.classList.remove('waiting', 'working', 'quiet'); c.classList.add(d.state === 'working' ? 'working' : d.state === 'done' ? 'ok' : 'failed');
+            if (d.state === 'working') {
+              Object.assign(c, { startedAt: Date.now(), limitMs: d.limitMs, stallMs: d.stallMs, quietMs: 0, quietAt: Date.now() });
+              setCore('thinking', { Architect: 'Drawing up plans…', Builder: 'Building…', Reviewer: 'Under review…', Lead: 'Final touches…' }[c.role] || 'Working…');
+            } else if (d.state === 'done') {
+              $('em', c).textContent = `done · ${mmss(d.elapsedMs || 0)}`;
+            } else {
+              c.classList.add('why-' + (d.why || 'empty'));
+              $('em', c).textContent = { timeout: `⏱ timed out after ${mins(d.elapsedMs || 0)} min`, stalled: '⚠ stalled, stopped', error: '✗ failed', stopped: 'stopped', empty: '✗ no answer' }[d.why] || '✗ no answer';
+              const explain = { timeout: `Ran out of its ${mins(c.limitMs || 0)}-minute limit.`, stalled: `Produced nothing for ${mins(c.stallMs || 0)} minutes, so it was stopped.`, error: 'The engine reported an error.', empty: 'The engine finished without answering.' }[d.why] || '';
+              if (d.why !== 'stopped') $('.a-body', c).insertAdjacentHTML('beforeend', `<p class="a-err">${esc(explain)}${d.error && d.why === 'error' ? ' ' + esc(String(d.error).slice(0, 200)) : ''} The team carries on without it.</p>`);
+            }
+            tick();
+          } else if (ev === 'stage-pulse') {
+            const c = cards[d.id]; if (!c) continue;
+            Object.assign(c, { startedAt: Date.now() - d.elapsedMs, limitMs: d.limitMs, stallMs: d.stallMs, quietMs: d.quietMs, quietAt: Date.now() });
+            tick();
+          } else if (ev === 'team-note') {
+            const n = document.createElement('div');
+            n.className = 'team-note ' + (d.level || 'info');
+            n.textContent = (d.level === 'warn' ? '⚠ ' : '') + d.text;
+            list.appendChild(n); scroll();
           } else if (ev === 'stage-ev') {
             const c = cards[d.id]; if (!c) continue;
+            c.quietMs = 0; c.quietAt = Date.now();
             if (d.ev === 'text') { c.text += d.text; $('.a-body', c).innerHTML = md(c.text.length > 1400 ? '…' + c.text.slice(-1400) : c.text); }
             else if (d.ev === 'tool') { const t = document.createElement('div'); t.className = 'tool'; t.innerHTML = `<b>▸ ${esc(String(d.name).toUpperCase())}</b>${esc(d.detail || '')}`; const tl = $('.a-tools', c); tl.appendChild(t); while (tl.children.length > 4) tl.firstChild.remove(); }
             else if (d.ev === 'error') $('.a-body', c).insertAdjacentHTML('beforeend', `<p class="a-err">${esc(d.message)}</p>`);
@@ -715,9 +763,14 @@
         }
       }
     } catch (e) {
-      if (e.name === 'AbortError') sys('Team build stopped.');
+      if (e.name === 'AbortError') { stopped = true; sys('Team build stopped.'); }
       else { hadError = true; addMsg('err', '', esc(e.message)); }
     }
+    clearInterval(ticker);
+    for (const c of order()) if (c.classList.contains('working')) { c.classList.remove('working', 'quiet'); c.classList.add('failed'); $('em', c).textContent = 'stopped'; }
+    const failedN = order().filter((c) => c.classList.contains('failed')).length;
+    progEl.className = 'team-progress' + (failedN ? ' warn' : '');
+    progEl.textContent = `${stopped ? 'Stopped after' : 'Finished in'} ${mmss(Date.now() - teamStart)}${failedN ? ` · ${failedN} stage${failedN === 1 ? '' : 's'} did not answer` : ' · every stage answered'}`;
     finalEl.classList.remove('cursor');
     state.busy = false; state.abort = null;
     $('#send').hidden = false; $('#stop').hidden = true;

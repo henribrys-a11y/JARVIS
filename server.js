@@ -1931,13 +1931,25 @@ async function handleTeam(req, res, body) {
   send('team', { stages });
   log(`TEAM ▸ ${existing ? `[improve ${existing}] ` : ''}${request.slice(0, 80)}  (plan ${lead}, build ${builder}, review ${reviewers.join('+')})`);
 
+  // Each stage reports its time limit, then a pulse every 15 s (elapsed, time since its last
+  // output), so the HUD can tell a working stage from a stuck one.
+  const stallMs = CFG.stallMinutes * 60000;
+  const note = (text, level = 'info') => { send('team-note', { text, level, at: Date.now() }); log(`TEAM ▸ ${text}`); };
   const stage = (st, args) => {
-    send('stage', { id: st.id, state: 'working' });
-    const emit = (ev, d) => { if (['text', 'tool', 'error'].includes(ev)) send('stage-ev', { id: st.id, ev, ...d }); };
     const limit = st.role === 'Reviewer' ? Math.min(timeout, CFG.reviewTimeoutMinutes * 60000) : timeout;
-    const p = runAgent(st.agent, args, emit, limit, CFG.codeWorkspace, 'team', CFG.stallMinutes * 60000);
-    if (emit.child) children.push(emit.child);
-    return p.then((r) => { send('stage', { id: st.id, state: r.text ? 'done' : 'failed', error: r.error }); return r; });
+    const t0 = Date.now();
+    let last = t0;
+    send('stage', { id: st.id, state: 'working', limitMs: limit, stallMs, startedAt: t0 });
+    const emit = (ev, d) => { last = Date.now(); if (['text', 'tool', 'error'].includes(ev)) send('stage-ev', { id: st.id, ev, ...d }); };
+    const p = runAgent(st.agent, args, emit, limit, CFG.codeWorkspace, 'team', stallMs);
+    if (emit.child) { children.push(emit.child); emit.child.stdout.on('data', () => { last = Date.now(); }); }
+    const pulse = setInterval(() => send('stage-pulse', { id: st.id, elapsedMs: Date.now() - t0, quietMs: Date.now() - last, limitMs: limit, stallMs }), 15000);
+    return p.then((r) => {
+      clearInterval(pulse);
+      const why = r.text ? null : /timed out/.test(r.error) ? 'timeout' : /stalled/.test(r.error) ? 'stalled' : aborted ? 'stopped' : r.error && r.error !== 'no answer' ? 'error' : 'empty';
+      send('stage', { id: st.id, state: r.text ? 'done' : 'failed', error: r.error, why, elapsedMs: Date.now() - t0 });
+      return r;
+    });
   };
   const finish = (data) => { clearInterval(heartbeat); send('team-done', data); send('done', {}); res.end(); };
   const q = (t, n) => '<<<\n' + String(t || '').slice(0, n) + '\n>>>';
@@ -1973,6 +1985,7 @@ async function handleTeam(req, res, body) {
     'Reply with what you built and anything you could not do or changed from the plan.',
   ].join('\n')));
   if (aborted) return;
+  if (!build.text) note(`The builder (${builder}) gave no answer (${build.error || 'no reply'}). The reviewers will inspect whatever exists, and the lead will build what is missing.`, 'warn');
 
   // 3. Reviews, in parallel
   const reviewStages = stages.filter((st) => st.role === 'Reviewer');
@@ -1985,6 +1998,30 @@ async function handleTeam(req, res, body) {
     `<project name="${project}">${code}</project>`,
   ].join('\n'))).then((r) => ({ agent: st.agent, ...r }))));
   if (aborted) return;
+  // A reviewer that failed is replaced once by an engine that has not reviewed yet (or the lead),
+  // so the lead never fixes blind. If at least one review came back, the build goes on with that.
+  const failedRev = reviews.filter((r) => !r.text);
+  if (failedRev.length) {
+    const okCount = reviews.length - failedRev.length;
+    note(`${failedRev.map((r) => r.agent).join(' and ')} could not review (${failedRev.map((r) => r.error || 'no answer').join('; ').slice(0, 160)}).${okCount ? ` Continuing with ${okCount} of ${reviews.length} reviews.` : ''}`, 'warn');
+    if (!okCount) {
+      const tried = new Set(reviews.map((r) => r.agent));
+      const sub = avail.find((e) => !tried.has(e) && e !== builder && !ledger.resting(e)) || lead;
+      const st = { id: 'review-fallback', role: 'Reviewer', agent: sub, fallback: true };
+      stages.splice(stages.length - 1, 0, st);
+      send('stage-add', { stage: st, before: 'fix' });
+      note(`No review came back, so ${sub} steps in as stand-in reviewer.`, 'warn');
+      const r = await stage(st, readOnlyCodeArgs(sub, [
+        `TEAM BUILD. You are a stand-in REVIEWER of the project "${project}" (the other reviewers failed). Its plan and source files are below: review from the text, no tools needed.`,
+        `The builder said: ${q(build.text, 2000)}`,
+        'Report the most serious problems first, in under 200 words: bugs, missing checklist items, UX, security or secrets. Be concrete (file, problem, fix). Do not modify files.',
+        `<project name="${project}">${code}</project>`,
+      ].join('\n')));
+      if (aborted) return;
+      reviews.push({ agent: sub, ...r });
+      if (!r.text) note('The stand-in review failed too. The lead will check the work without reviews.', 'warn');
+    }
+  }
 
   // 4. Fix and finish
   const notes = reviews.filter((r) => r.text).map((r) => `### ${r.agent.toUpperCase()} review\n${r.text}`).join('\n\n') || '(no reviews came back)';

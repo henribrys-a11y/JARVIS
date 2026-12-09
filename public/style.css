@@ -511,3 +511,14 @@ table.ledger i.ok { color: var(--cyan); } table.ledger i.bad { color: var(--red)
 .sg-foot { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .sg-foot small { flex: 1; font-size: 11px; opacity: .6; }
 .console-panel[hidden] { display: none; }
+
+/* Team build progress: stage timers, stuck warnings, notes */
+.team-progress { font-size: 12px; padding: 4px 8px; margin: 4px 0 6px; border-left: 3px solid var(--amber); opacity: .9; }
+.team-progress.warn { border-left-color: var(--red); color: var(--red); }
+.agent-card.quiet { border-color: var(--red); }
+.agent-card.quiet .a-head em { color: var(--red); }
+.agent-card.quiet .a-head i { background: var(--red); animation: none; }
+.agent-card.fallback { border-style: dashed; }
+.agent-card.failed.why-timeout, .agent-card.failed.why-stalled { opacity: .8; }
+.team-note { font-size: 12.5px; padding: 3px 8px; border-left: 3px solid var(--muted); }
+.team-note.warn { border-left-color: var(--red); }
