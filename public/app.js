@@ -654,20 +654,23 @@
 
   // ------------------------------------------------------------ team build: every AI builds together
   const ROLE_ICON = { Architect: '✎', Builder: '⚒', Reviewer: '⌕', Lead: '✓' };
-  async function runTeam(message, { label = '', show = '', reason = '', project = '', into = null } = {}) {
+  // attach = the id of a build already running on the server (after a reload or a dropped connection).
+  async function runTeam(message, { label = '', show = '', reason = '', project = '', into = null, attach = null } = {}) {
     msgTarget = into;
     if (!into && state.view !== 'study') showView('study');
     stopSpeaking(); pauseWake();
     state.busy = true;
     $('#send').hidden = true; $('#stop').hidden = false;
     setCore('thinking', 'The team assembles…');
-    addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()} · TEAM${label ? ' · ' + esc(label) : ''}`, esc(show || message));
+    const userLine = (lbl, text) => addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()} · TEAM${lbl ? ' · ' + esc(lbl) : ''}`, esc(text));
+    if (!attach) userLine(label, show || message);
     const box = addMsg('ai team', 'J.A.R.V.I.S. <span class="tag">— the whole staff at work</span>', `${reason ? `<div class="tool route"><b>Why</b>${esc(reason)}</div>` : ''}<div class="team-progress">Assembling the team…</div><div class="team-stages"></div><div class="swarm-final"><div class="who">The Result</div><div class="md cursor"><span class="thinking-dots">the architect is drawing up plans</span></div></div>`);
     const list = $('.team-stages', box), finalEl = $('.swarm-final .md', box);
     const cards = {};
     let result = null, hadError = false;
     // Live progress: which stage, how long it has run, and how long since it last produced output.
-    const progEl = $('.team-progress', box), teamStart = Date.now();
+    const progEl = $('.team-progress', box);
+    let teamStart = Date.now();
     let stopped = false;
     const mmss = (ms) => { const t = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
     const mins = (ms) => Math.round(ms / 60000);
@@ -700,9 +703,20 @@
     const ticker = setInterval(tick, 1000);
     const ctrl = new AbortController();
     state.abort = ctrl;
+    // The build runs on the server whatever happens to this page: if the stream drops, reconnect
+    // and replay its progress. Only Belay stops it.
+    let runId = attach, tries = 0, announced = false;
+    for (;;) {
     try {
-      const res = await fetch('/api/team', { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' }, body: JSON.stringify({ message, project: project || undefined }) });
+      const res = runId
+        ? await fetch('/api/team/attach?id=' + encodeURIComponent(runId), { signal: ctrl.signal })
+        : await fetch('/api/team', { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' }, body: JSON.stringify({ message, label: label || '', project: project || undefined }) });
+      if (res.status === 409 && !runId) {
+        const j = await res.json().catch(() => ({}));
+        if (j.id) { runId = j.id; sys('A team build is already under way, sir; following that one instead.'); continue; }
+      }
       if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+      tries = 0;
       const reader = res.body.getReader(), dec = new TextDecoder();
       let buf = '';
       for (;;) {
@@ -716,7 +730,13 @@
           const line = (chunk.match(/^data: (.*)$/m) || [])[1];
           if (!ev || !line) continue;
           let d; try { d = JSON.parse(line); } catch (_) { continue; }
-          if (ev === 'team') {
+          if (ev === 'run') {
+            runId = d.id; teamStart = d.startedAt || teamStart;
+            store.set('teamRun', { id: d.id, seen: false });
+            if (attach && !announced) { const u = userLine(d.label, d.request); box.before(u); }
+            announced = true;
+            if (d.replay) { list.innerHTML = ''; for (const k of Object.keys(cards)) delete cards[k]; } // rebuilt from the replay
+          } else if (ev === 'team') {
             for (const st of d.stages) addCard(st);
             tick();
           } else if (ev === 'stage-add') {
@@ -725,7 +745,7 @@
             const c = cards[d.id]; if (!c) continue;
             c.classList.remove('waiting', 'working', 'quiet'); c.classList.add(d.state === 'working' ? 'working' : d.state === 'done' ? 'ok' : 'failed');
             if (d.state === 'working') {
-              Object.assign(c, { startedAt: Date.now(), limitMs: d.limitMs, stallMs: d.stallMs, quietMs: 0, quietAt: Date.now() });
+              Object.assign(c, { startedAt: d.startedAt || Date.now(), limitMs: d.limitMs, stallMs: d.stallMs, quietMs: 0, quietAt: Date.now() });
               setCore('thinking', { Architect: 'Drawing up plans…', Builder: 'Building…', Reviewer: 'Under review…', Lead: 'Final touches…' }[c.role] || 'Working…');
             } else if (d.state === 'done') {
               $('em', c).textContent = `done · ${mmss(d.elapsedMs || 0)}`;
@@ -762,11 +782,24 @@
           }
         }
       }
+      if (result) break;
     } catch (e) {
-      if (e.name === 'AbortError') { stopped = true; sys('Team build stopped.'); }
-      else { hadError = true; addMsg('err', '', esc(e.message)); }
+      if (e.name === 'AbortError') {
+        stopped = true;
+        if (runId) post('/api/team/stop', { id: runId }).catch(() => {});
+        sys('Team build stopped.'); break;
+      }
+      if (!runId || /no longer on record/.test(e.message)) { hadError = true; addMsg('err', '', esc(e.message)); break; }
+    }
+    // The stream ended without a result: the connection dropped, the build carries on.
+    if (++tries > 100) { hadError = true; addMsg('err', '', 'I have lost touch with the team build, sir. It may still be running: reload the page to reconnect.'); break; }
+    progEl.className = 'team-progress warn';
+    progEl.textContent = 'Connection lost. The team keeps working; reconnecting…';
+    await new Promise((r) => setTimeout(r, 3000));
+    if (ctrl.signal.aborted) { stopped = true; post('/api/team/stop', { id: runId }).catch(() => {}); sys('Team build stopped.'); break; }
     }
     clearInterval(ticker);
+    if (runId && (result || stopped)) store.set('teamRun', { id: runId, seen: true });
     for (const c of order()) if (c.classList.contains('working')) { c.classList.remove('working', 'quiet'); c.classList.add('failed'); $('em', c).textContent = 'stopped'; }
     const failedN = order().filter((c) => c.classList.contains('failed')).length;
     progEl.className = 'team-progress' + (failedN ? ' warn' : '');
@@ -1764,6 +1797,16 @@
     catch (e) { toast(e.message, true); loadSuggestions(); }
   });
 
+  // A team build still running on the server (or finished while this page was away): show it.
+  async function resumeTeam() {
+    let r; try { r = (await api('/api/team/current')).run; } catch (_) { return; }
+    if (!r || state.busy) return;
+    const mine = store.get('teamRun', null);
+    if (r.done && !(mine && mine.id === r.id && !mine.seen)) return;
+    showView('workshop');
+    runTeam(null, { attach: r.id, into: wsLog });
+  }
+
   // ------------------------------------------------------------ live server events
   function connectEvents() {
     const es = new EventSource('/api/events');
@@ -1825,6 +1868,7 @@
     connectEvents();
     showView(store.get("view", "study"));
     loadSuggestions();
+    resumeTeam();
     if (s && !s.features?.spotify) $('#proto-music').hidden = true;
     await line('All is in order, sir.', 'ok', 420); bar.style.width = '100%';
     $('#boot').classList.add('gone');
