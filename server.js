@@ -85,6 +85,7 @@ function loadConfig() {
     agendaModel: c.agendaModel || 'haiku',
     notifications: c.notifications !== false,
     vaultSnapshots: c.vaultSnapshots !== false,
+    weeklySuggestions: c.weeklySuggestions !== false,
     memoryFile: c.memoryFile || '_AI/JARVIS Memory.md',
     routines: Array.isArray(c.routines) ? c.routines : [],
     routinesFolder: c.routinesFolder || 'Resources/Routines',
@@ -2126,6 +2127,84 @@ async function handleSwarm(req, res, body) {
   res.end();
 }
 
+// ---------------------------------------------------------------- the suggestion box
+// Each engine looks at JARVIS's own code (read-only) and asks for what it would most like
+// improved. Suggestions wait in .state/suggestions.json until Henri approves or dismisses them.
+const suggestions = {
+  data: readState('suggestions', { items: [], gatheredAt: 0 }),
+  running: null,
+  save() { writeState('suggestions', this.data); broadcast('suggestions', this.view()); },
+  view() { return { items: this.data.items.slice().sort((a, b) => b.at - a.at), gatheredAt: this.data.gatheredAt, running: !!this.running }; },
+  set(id, status) {
+    const s = this.data.items.find((x) => x.id === id);
+    if (!s) throw httpError(404, 'no such suggestion');
+    if (!['new', 'approved', 'dismissed', 'done'].includes(status)) throw httpError(400, 'bad status');
+    s.status = status; s.changed = Date.now();
+    this.save();
+    return { ok: true };
+  },
+  add(engine, s) {
+    const title = String(s.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!title) return false;
+    const key = title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (this.data.items.some((x) => x.key === key)) return false;
+    this.data.items.push({
+      id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), key, engine, title,
+      why: String(s.why || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+      area: String(s.area || '').slice(0, 40), effort: ['small', 'medium', 'large'].includes(s.effort) ? s.effort : 'medium',
+      status: 'new', at: Date.now(),
+    });
+    return true;
+  },
+  // Ask every engine (in parallel) for up to three improvements.
+  gather(reason = '') {
+    if (this.running) return this.running;
+    const agents = PROVIDERS.filter(engineOn);
+    if (!agents.length) return Promise.resolve(this.view());
+    let tail = '';
+    try { tail = fs.readFileSync(path.join(ROOT, 'logs', 'jarvis.log'), 'utf8').split('\n').filter((l) => /fail|error|could not|timed out|refus|denied/i.test(l)).slice(-25).join('\n'); } catch (_) {}
+    const stats = ledger.view();
+    const known = this.data.items.filter((x) => x.status !== 'dismissed').slice(-40).map((x) => `- ${x.title} (${x.status})`).join('\n');
+    const dismissed = this.data.items.filter((x) => x.status === 'dismissed').slice(-20).map((x) => `- ${x.title}`).join('\n');
+    log(`SUGGESTIONS ▸ asking ${agents.join(', ')}${reason ? ` (${reason})` : ''}`);
+    broadcast('suggestions', { ...this.view(), running: true });
+    this.running = (async () => {
+      const results = await Promise.all(agents.map((agent) => {
+        const prompt = [
+          `You are ${agent}, one of the AI engines that power J.A.R.V.I.S., ${CFG.userName}'s personal assistant.`,
+          `JARVIS's own source code is in your working directory (${ROOT}): server.js (the Node server that runs you), public/ (the HUD), README.md (what it does), config.json.`,
+          'Read what you need with your file-reading and search tools only (no shell commands; do NOT change any file). Then say what you would most like improved: features he would love, things that break or annoy, how you are used (your prompts, tools, permissions, timeouts), the Team build and the Workshop.',
+          `Usage this week per engine: ${JSON.stringify(stats.engines)}`,
+          tail ? `Recent problems from the server log:\n${tail}` : '',
+          known ? `Already suggested (do not repeat):\n${known}` : '',
+          dismissed ? `He turned these down (do not suggest again):\n${dismissed}` : '',
+          'Reply with ONLY a JSON array of at most 3 items, most valuable first, no prose and no code fence:',
+          '[{"title":"<max 10 words>","why":"<one or two sentences: the problem and what to change, naming files or functions>","area":"<HUD|server|engines|team|memory|voice|other>","effort":"small|medium|large"}]',
+        ].filter(Boolean).join('\n\n');
+        return runAgent(agent, swarmArgs(agent, prompt), () => {}, 10 * 60000, ROOT, 'suggest').then((r) => ({ agent, ...r }));
+      }));
+      let added = 0;
+      for (const r of results) {
+        try {
+          const arr = JSON.parse(String(r.text || '').match(/\[[\s\S]*\]/)[0]);
+          for (const s of arr.slice(0, 3)) if (this.add(r.agent, s)) added++;
+        } catch (_) { if (r.text || r.error) log(`Suggestions: no usable answer from ${r.agent}${r.error ? ': ' + String(r.error).slice(0, 120) : ''}`); }
+      }
+      this.data.gatheredAt = Date.now();
+      this.running = null;
+      this.save();
+      log(`Suggestions: ${added} new`);
+      return { ...this.view(), added };
+    })();
+    return this.running;
+  },
+  // Once a week, when nothing else is running.
+  maybeWeekly() {
+    if (!CFG.weeklySuggestions || this.running || busyCount()) return;
+    if (Date.now() - this.data.gatheredAt > 7 * 86400000) this.gather('weekly');
+  },
+};
+
 // ---------------------------------------------------------------- agenda (Google Calendar cache)
 // The server can't call the Calendar connector itself, so a small, cheap Claude run fetches
 // upcoming events as JSON. Refreshed hourly (6:00-23:00) and after JARVIS changes the calendar.
@@ -2519,6 +2598,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/memory') return sendJson(res, 200, { file: CFG.memoryFile, items: memory.items() });
     if (req.method === 'GET' && p === '/api/convos') return sendJson(res, 200, { items: convos.list() });
     if (req.method === 'GET' && p === '/api/convo') { const c = convos.get(url.searchParams.get('id')); return c ? sendJson(res, 200, c) : sendJson(res, 404, { error: 'no such conversation' }); }
+    if (req.method === 'GET' && p === '/api/suggestions') return sendJson(res, 200, suggestions.view());
     if (req.method === 'GET' && p === '/api/ledger') return sendJson(res, 200, ledger.view());
     if (req.method === 'GET' && p === '/api/routines') return sendJson(res, 200, routines.list());
     if (req.method === 'GET' && p === '/api/history') {
@@ -2530,6 +2610,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST') {
       const body = await readBody(req);
       if (p === '/api/chat') return await handleChat(req, res, body);
+      if (p === '/api/suggestions/gather') return sendJson(res, 200, await suggestions.gather('asked'));
+      if (p === '/api/suggestions/set') return sendJson(res, 200, suggestions.set(String(body.id || ''), String(body.status || '')));
       if (p === '/api/convos/delete') return sendJson(res, 200, convos.remove(body.id));
       if (p === '/api/swarm') return await handleSwarm(req, res, body);
       if (p === '/api/team') return await handleTeam(req, res, body);
@@ -2633,6 +2715,7 @@ server.listen(PORT, '127.0.0.1', () => {
   setInterval(() => routines.check().catch((e) => log('Routine check failed: ' + e.message)), 30000);
   fs.mkdirSync(CONVO_DIR, { recursive: true });
   setInterval(() => convos.summariseIdle(), 5 * 60000);
+  setInterval(() => suggestions.maybeWeekly(), 30 * 60000);
   setTimeout(housekeeping, 20000);
   setInterval(housekeeping, 6 * 3600000);
   if (CFG.vaultSnapshots && fs.existsSync(CFG.vault)) snap.commit('JARVIS started').catch((e) => log('Vault history unavailable: ' + e.message));

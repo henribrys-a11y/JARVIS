@@ -150,7 +150,32 @@
       </div>
     </div>
 
-    <div class="panel console-panel">
+    <div class="view-tabs" role="tablist">
+      <button data-view="study" class="active" title="Talk to JARVIS">The Study</button>
+      <button data-view="workshop" title="Every AI codes together on one project">⚒ The Workshop</button>
+      <button data-view="suggest" title="What the AIs would like improved in JARVIS">✉ Suggestion Box <b id="sg-badge" hidden></b></button>
+    </div>
+    <div class="panel console-panel" id="workshop-panel" hidden>
+      <div class="panel-head"><span>The Workshop</span><span class="head-actions"><em id="ws-staff">—</em></span></div>
+      <form id="ws-form" autocomplete="off">
+        <div class="ws-row">
+          <select id="ws-project" title="Start a new project or improve an existing one"><option value="">✦ A new project</option></select>
+          <button type="submit" id="ws-go">⚒ Build together</button>
+        </div>
+        <textarea id="ws-brief" rows="3" placeholder="What shall the staff build, sir? e.g. a habit tracker with streaks that works on my phone"></textarea>
+      </form>
+      <div class="ws-projects-head">Projects in ~/JARVIS-Code <em>click one to work on it</em></div>
+      <ul id="ws-projects" class="ws-projects"></ul>
+      <div id="ws-log" class="console ws-log"><div class="msg sys"><div class="body">The architect plans, the builder builds, the reviewers inspect, and the lead fixes what they found. Their work appears here as they go.</div></div></div>
+    </div>
+    <div class="panel console-panel" id="suggest-panel" hidden>
+      <div class="panel-head"><span>The Suggestion Box</span><span class="head-actions"><em id="sg-age">—</em><button class="mini" id="sg-gather" title="Every AI reads JARVIS's code and proposes improvements">Ask the staff</button></span></div>
+      <div class="sg-filters">
+        <button data-sg="new" class="active">New</button><button data-sg="approved">Approved</button><button data-sg="done">Done</button><button data-sg="dismissed">Dismissed</button>
+      </div>
+      <ul id="sg-list" class="sg-list"><li class="empty">Nothing in the box yet.</li></ul>
+    </div>
+    <div class="panel console-panel" id="study-panel">
       <div class="panel-head">
         <span>The Study</span>
         <span class="head-actions">

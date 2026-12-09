@@ -450,12 +450,14 @@
 
   // ------------------------------------------------------------ console
   const con = $('#console');
-  const scroll = () => { con.scrollTop = con.scrollHeight; };
+  // Messages go to the Study, or to the Workshop while a workshop build is running.
+  let msgTarget = null;
+  const scroll = () => { const t = msgTarget || con; t.scrollTop = t.scrollHeight; };
   function addMsg(cls, who, html) {
     const d = document.createElement('div');
     d.className = 'msg ' + cls;
     d.innerHTML = (who ? `<div class="who">${who}</div>` : '') + `<div class="body">${html}</div>`;
-    con.appendChild(d); scroll();
+    (msgTarget || con).appendChild(d); scroll();
     return d;
   }
   const sys = (t) => addMsg('sys', '', esc(t));
@@ -505,6 +507,7 @@
   }
   async function run(message, { provider = state.provider, fresh = false, label = '', show = '', workspace = 'vault', routed = null, tried = [], images = [] } = {}) {
     message = String(message || '').trim();
+    if (state.view && state.view !== 'study' && !state.busy) showView('study');
     if (!message || state.busy) { if (state.busy) toast('Still working on the last request', true); return; }
     if (provider === 'swarm') return runSwarm(message, { label, show });
     if (provider === 'team') return runTeam(message, { label, show });
@@ -651,7 +654,9 @@
 
   // ------------------------------------------------------------ team build: every AI builds together
   const ROLE_ICON = { Architect: '✎', Builder: '⚒', Reviewer: '⌕', Lead: '✓' };
-  async function runTeam(message, { label = '', show = '', reason = '', project = '' } = {}) {
+  async function runTeam(message, { label = '', show = '', reason = '', project = '', into = null } = {}) {
+    msgTarget = into;
+    if (!into && state.view !== 'study') showView('study');
     stopSpeaking(); pauseWake();
     state.busy = true;
     $('#send').hidden = true; $('#stop').hidden = false;
@@ -723,6 +728,8 @@
       state.lastProject = proj; workshopCard(proj);
       speak(`The team has finished ${result.project}, sir. It is ready to try, package or publish.`).then(resumeWake);
     } else resumeWake();
+    msgTarget = null;
+    if (into) loadWorkshop();
   }
 
   // ------------------------------------------------------------ the workshop: try, package, share
@@ -986,7 +993,7 @@
     uploadDoc(new File([f], f.name && f.name !== 'image.png' ? f.name : `screenshot-${Date.now()}.${ext}`, { type: f.type }));
   });
   $('#doc-input').addEventListener('change', (e) => { uploadDoc(e.target.files[0]); e.target.value = ''; });
-  const studyPanel = $('.console-panel');
+  const studyPanel = $('#study-panel');
   ['dragenter', 'dragover'].forEach((ev) => studyPanel.addEventListener(ev, (e) => {
     if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
     e.preventDefault(); studyPanel.classList.add('dropping');
@@ -1605,11 +1612,111 @@
   }
   $('#undo').addEventListener('click', undoLast);
 
+  // ------------------------------------------------------------ views: Study, Workshop, Suggestion Box
+  function showView(v) {
+    state.view = v; store.set('view', v);
+    $('.view-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+    $('#study-panel').hidden = v !== 'study';
+    $('#workshop-panel').hidden = v !== 'workshop';
+    $('#suggest-panel').hidden = v !== 'suggest';
+    if (v === 'workshop') loadWorkshop();
+    if (v === 'suggest') loadSuggestions();
+  }
+  $('.view-tabs button').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
+
+  const wsLog = $('#ws-log');
+  const cap = (p) => p.charAt(0).toUpperCase() + p.slice(1);
+  async function loadWorkshop() {
+    const up = ['claude', 'codex', 'gemini', 'grok'].filter((p) => state.status?.[p]?.available && !(state.status.resting || []).includes(p));
+    $('#ws-staff').textContent = up.length ? `On duty: ${up.map(cap).join(', ')}` : 'No engines on duty';
+    let list = [];
+    try { list = await api('/api/projects'); } catch (_) {}
+    const sel = $('#ws-project'), keep = sel.value;
+    sel.innerHTML = '<option value="">✦ A new project</option>' + list.map((p) => `<option value="${esc(p.name)}">Improve: ${esc(p.name)}</option>`).join('');
+    if (list.some((p) => p.name === keep)) sel.value = keep;
+    const ul = $('#ws-projects');
+    ul.innerHTML = list.length ? '' : '<li class="empty">No projects yet. Describe one above.</li>';
+    for (const p of list.slice(0, 30)) {
+      const li = document.createElement('li');
+      li.className = p.name === sel.value ? 'active' : '';
+      li.innerHTML = `<b>${esc(p.name)}</b><small>${p.web ? 'web app · ' : ''}${ago(p.modified)}</small>`;
+      li.title = 'Work on ' + p.name;
+      li.onclick = () => {
+        sel.value = p.name; loadWorkshop();
+        msgTarget = wsLog; workshopCard(p); msgTarget = null;
+        $('#ws-brief').placeholder = `What should the team improve in “${p.name}”? e.g. add a dark mode and fix the scoring bug`;
+        $('#ws-brief').focus();
+      };
+      ul.appendChild(li);
+    }
+  }
+  $('#ws-project').addEventListener('change', () => {
+    const p = $('#ws-project').value;
+    $('#ws-brief').placeholder = p ? `What should the team improve in “${p}”?` : 'What shall the staff build, sir? e.g. a habit tracker with streaks that works on my phone';
+    loadWorkshop();
+  });
+  $('#ws-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (state.busy) return toast('Still working on the last request', true);
+    const brief = $('#ws-brief').value.trim(), project = $('#ws-project').value;
+    if (!brief) return toast(project ? 'Tell the team what to improve, sir.' : 'Describe what to build, sir.', true);
+    $('#ws-brief').value = '';
+    runTeam(project ? `Improve ${project}: ${brief}` : brief, { project, label: project ? 'IMPROVE ' + project : 'NEW BUILD', show: brief, into: wsLog });
+  });
+  $('#ws-brief').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('#ws-form').requestSubmit(); });
+
+  state.sgFilter = 'new';
+  $('.sg-filters button').forEach((b) => b.addEventListener('click', () => {
+    state.sgFilter = b.dataset.sg;
+    $('.sg-filters button').forEach((x) => x.classList.toggle('active', x === b));
+    renderSuggestions(state.sg);
+  }));
+  async function loadSuggestions() {
+    try { renderSuggestions(await api('/api/suggestions')); } catch (_) {}
+  }
+  function renderSuggestions(d) {
+    if (!d) return;
+    state.sg = d;
+    const fresh = d.items.filter((x) => x.status === 'new').length;
+    $('#sg-badge').hidden = !fresh; $('#sg-badge').textContent = fresh;
+    $('#sg-age').textContent = d.running ? 'the staff are writing…' : d.gatheredAt ? 'last asked ' + ago(d.gatheredAt) : 'never asked';
+    $('#sg-gather').disabled = !!d.running;
+    const items = d.items.filter((x) => x.status === state.sgFilter);
+    const ul = $('#sg-list');
+    ul.innerHTML = items.length ? '' : `<li class="empty">${state.sgFilter === 'new' ? (d.running ? 'The staff are reading the code and writing their notes…' : 'Nothing new. Press “Ask the staff” and every AI will say what it would improve.') : 'None here.'}</li>`;
+    for (const it of items) {
+      const li = document.createElement('li');
+      const acts = { new: ['approve', 'dismiss'], approved: ['copy', 'done', 'dismiss'], done: ['reopen'], dismissed: ['reopen'] }[it.status];
+      const label = { approve: '✓ Approve', dismiss: '✗ Dismiss', copy: '⧉ Copy as task', done: 'Mark done', reopen: 'Reopen' };
+      li.innerHTML = `<div class="sg-head"><i class="sg-eng e-${esc(it.engine)}">${esc(cap(it.engine))}</i><b>${esc(it.title)}</b></div>
+        <p>${esc(it.why)}</p>
+        <div class="sg-foot"><small>${esc(it.area || 'general')} · ${esc(it.effort)} · ${ago(it.at)}</small>${acts.map((a) => `<button class="mini" data-a="${a}">${label[a]}</button>`).join('')}</div>`;
+      $('button', li).forEach((b) => b.onclick = async () => {
+        const a = b.dataset.a;
+        if (a === 'copy') {
+          const task = `Improve JARVIS (~/JARVIS): ${it.title}. ${it.why} (suggested by ${cap(it.engine)})`;
+          return navigator.clipboard.writeText(task).then(() => toast('Copied, sir. Paste it to Claude Code to have it built.'));
+        }
+        const status = { approve: 'approved', dismiss: 'dismissed', done: 'done', reopen: 'new' }[a];
+        try { await post('/api/suggestions/set', { id: it.id, status }); } catch (e) { return toast(e.message, true); }
+        loadSuggestions();
+      });
+      ul.appendChild(li);
+    }
+  }
+  $('#sg-gather').addEventListener('click', async () => {
+    $('#sg-gather').disabled = true;
+    toast('Very good, sir. The staff are reading the code; this takes a few minutes.');
+    try { const r = await post('/api/suggestions/gather', {}); renderSuggestions(r); toast(r.added ? `${r.added} new suggestion${r.added === 1 ? '' : 's'} in the box, sir.` : 'The staff had nothing new to add, sir.'); }
+    catch (e) { toast(e.message, true); loadSuggestions(); }
+  });
+
   // ------------------------------------------------------------ live server events
   function connectEvents() {
     const es = new EventSource('/api/events');
     // Reconnected after a server restart: refresh status (and notice an upgrade).
     es.addEventListener('open', () => { if (state.sseOpened) { loadStatus(); loadAgenda(); } state.sseOpened = true; });
+    es.addEventListener('suggestions', (e) => { try { renderSuggestions(JSON.parse(e.data)); } catch (_) {} });
     es.addEventListener('agenda', (e) => { try { state.agenda = JSON.parse(e.data); renderAgenda(state.agenda); } catch (_) {} });
     es.addEventListener('config', () => { loadStatus().then(renderVoicePicker); toast('Settings refreshed, sir.'); });
     es.addEventListener('notice', (e) => { try { sys(JSON.parse(e.data).message); } catch (_) {} });
@@ -1663,6 +1770,8 @@
     await Promise.all([loadTasks(), loadNotes(), loadAgenda(), loadHealth(), loadHistory()]);
     showBook(state.book);
     connectEvents();
+    showView(store.get("view", "study"));
+    loadSuggestions();
     if (s && !s.features?.spotify) $('#proto-music').hidden = true;
     await line('All is in order, sir.', 'ok', 420); bar.style.width = '100%';
     $('#boot').classList.add('gone');
