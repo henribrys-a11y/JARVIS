@@ -1615,14 +1615,14 @@
   // ------------------------------------------------------------ views: Study, Workshop, Suggestion Box
   function showView(v) {
     state.view = v; store.set('view', v);
-    $('.view-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+    $$('.view-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
     $('#study-panel').hidden = v !== 'study';
     $('#workshop-panel').hidden = v !== 'workshop';
     $('#suggest-panel').hidden = v !== 'suggest';
     if (v === 'workshop') loadWorkshop();
     if (v === 'suggest') loadSuggestions();
   }
-  $('.view-tabs button').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
+  $$('.view-tabs button').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
 
   const wsLog = $('#ws-log');
   const cap = (p) => p.charAt(0).toUpperCase() + p.slice(1);
@@ -1666,9 +1666,9 @@
   $('#ws-brief').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('#ws-form').requestSubmit(); });
 
   state.sgFilter = 'new';
-  $('.sg-filters button').forEach((b) => b.addEventListener('click', () => {
+  $$('.sg-filters button').forEach((b) => b.addEventListener('click', () => {
     state.sgFilter = b.dataset.sg;
-    $('.sg-filters button').forEach((x) => x.classList.toggle('active', x === b));
+    $$('.sg-filters button').forEach((x) => x.classList.toggle('active', x === b));
     renderSuggestions(state.sg);
   }));
   async function loadSuggestions() {
@@ -1691,7 +1691,7 @@
       li.innerHTML = `<div class="sg-head"><i class="sg-eng e-${esc(it.engine)}">${esc(cap(it.engine))}</i><b>${esc(it.title)}</b></div>
         <p>${esc(it.why)}</p>
         <div class="sg-foot"><small>${esc(it.area || 'general')} · ${esc(it.effort)} · ${ago(it.at)}</small>${acts.map((a) => `<button class="mini" data-a="${a}">${label[a]}</button>`).join('')}</div>`;
-      $('button', li).forEach((b) => b.onclick = async () => {
+      $$('button', li).forEach((b) => b.onclick = async () => {
         const a = b.dataset.a;
         if (a === 'copy') {
           const task = `Improve JARVIS (~/JARVIS): ${it.title}. ${it.why} (suggested by ${cap(it.engine)})`;
