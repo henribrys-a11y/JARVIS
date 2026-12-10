@@ -8,6 +8,19 @@
     set(k, v) { try { localStorage.setItem('jarvis.' + k, JSON.stringify(v)); } catch (_) {} },
   };
 
+  // The look of the HUD: Liquid Glass (default), Ink & Paper or Green Leather.
+  const THEMES = { glass: 'glass.css', ink: 'ink.css', gentleman: 'gentleman.css' };
+  function setTheme(t) {
+    if (!THEMES[t]) t = 'glass';
+    const link = document.getElementById('theme-css');
+    if (link && !link.href.endsWith(THEMES[t])) link.href = THEMES[t];
+    document.documentElement.dataset.theme = t;
+    store.set('theme', t);
+    const sel = document.getElementById('theme-select'); if (sel) sel.value = t;
+  }
+  setTheme(store.get('theme', 'glass'));
+  document.getElementById('theme-select')?.addEventListener('change', (e) => setTheme(e.target.value));
+
   const state = {
     status: null,
     provider: store.get('provider', 'auto'),

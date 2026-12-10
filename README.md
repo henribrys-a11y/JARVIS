@@ -37,6 +37,8 @@ Both tools run **inside your vault folder**, so they read and follow `CLAUDE.md`
 
 ## What's on screen
 
+- **Look**: the HUD uses **Liquid Glass** by default: Apple-style frosted glass panels over a slowly drifting colour wallpaper, capsule buttons, message bubbles, and it follows your Mac's light or dark appearance. Switch to **Ink & Paper** or **Green Leather** with the picker in the Study header (remembered in this browser). Themes live in `public/glass.css`, `public/ink.css` and `public/gentleman.css`.
+
 - **Comms console**: chat with Claude, Codex, Gemini or Grok (use the toggle). Replies stream in live, and each file the AI reads or edits shows as an amber line. The conversation continues until you press **NEW SESSION**.
 - **Voice**: click the arc reactor or the mic (or press ⌘J) to talk, and say "Jarvis, …" if you like. Turn on **VOICE: ON** to have replies read aloud in a British voice. Voice input works in Chrome and Safari; in Safari, Siri/Dictation must be enabled.
 - **Mission objectives**: every `- [ ]` task across your vault. Click a task to tick it off in the actual note, or Alt-click to open its note. New objectives go under `## Today` in `Areas/To-do.md`.

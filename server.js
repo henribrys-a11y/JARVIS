@@ -2609,7 +2609,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=u
 // Changes whenever a HUD file changes, so an open HUD knows to offer a reload.
 function hudBuild() {
   let h = 0;
-  for (const f of ['index.html', 'app.js', 'style.css', 'ink.css', 'gentleman.css']) {
+  for (const f of ['index.html', 'app.js', 'style.css', 'ink.css', 'gentleman.css', 'glass.css']) {
     try { h = (h * 31 + Math.round(fs.statSync(path.join(PUBLIC, f)).mtimeMs)) % 2147483647; } catch (_) {}
   }
   return h.toString(36);

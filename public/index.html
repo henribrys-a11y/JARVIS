@@ -9,8 +9,8 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Cormorant+SC:wght@500;600&family=EB+Garamond:ital,wght@0,400;0,500;1,400&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
-<link rel="stylesheet" href="ink.css">
-<!-- <link rel="stylesheet" href="gentleman.css">  green-leather version -->
+<link rel="stylesheet" href="glass.css" id="theme-css">
+<!-- themes: glass.css (Liquid Glass), ink.css (Ink & Paper), gentleman.css (green leather); pick one in the Study header -->
 </head>
 <body>
 <div class="bg-grid"></div>
@@ -179,6 +179,7 @@
       <div class="panel-head">
         <span>The Study</span>
         <span class="head-actions">
+          <select id="theme-select" class="mini" title="Look of the HUD"><option value="glass">Liquid Glass</option><option value="ink">Ink &amp; Paper</option><option value="gentleman">Green Leather</option></select>
           <select id="voice-select" class="mini" title="JARVIS voice"></select>
           <button id="fx-toggle" class="mini" title="AI voice filter">Acoustics: on</button>
           <button id="voice-toggle" class="mini" title="Spoken replies">Voice: on</button>
