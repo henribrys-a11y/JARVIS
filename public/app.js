@@ -921,17 +921,20 @@
   }
 
   // ------------------------------------------------------------ swarm: every AI answers, Claude merges
-  async function runSwarm(message, { label = '', show = '', reason = '' } = {}) {
+  // attach = the id of a council still sitting on the server (after a reload or dropped connection).
+  async function runSwarm(message, { label = '', show = '', reason = '', attach = null } = {}) {
+    if (state.view && state.view !== 'study') showView('study');
     stopSpeaking(); pauseWake();
     state.busy = true;
     $('#send').hidden = true; $('#stop').hidden = false;
     setCore('thinking', 'The council convenes…');
-    addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()} · COUNCIL${label ? ' · ' + esc(label) : ''}`, esc(show || message));
+    const userLine = (lbl, text) => addMsg('user', `${(state.status?.user || 'YOU').toUpperCase()} · COUNCIL${lbl ? ' · ' + esc(lbl) : ''}`, esc(text));
+    if (!attach) userLine(label, show || message);
     const box = addMsg('ai swarm', 'J.A.R.V.I.S. <span class="tag">— the council</span>', '<div class="swarm-grid"></div><div class="swarm-final"><div class="who">The Verdict</div><div class="md cursor"><span class="thinking-dots">the council deliberates</span></div></div>');
     if (reason) $('.swarm-grid', box).insertAdjacentHTML('beforebegin', `<div class="tool route"><b>Why</b>${esc(reason)}</div>`);
     const grid = $('.swarm-grid', box), finalEl = $('.swarm-final .md', box), finalWho = $('.swarm-final .who', box);
     const cards = {};
-    let final = '', hadError = false;
+    let final = '', hadError = false, finished = false, stopped = false;
     const card = (agent) => cards[agent] || (cards[agent] = (() => {
       const c = document.createElement('div');
       c.className = 'agent-card working';
@@ -940,13 +943,23 @@
     })());
     const ctrl = new AbortController();
     state.abort = ctrl;
+    // The council sits on the server: if the stream drops, reconnect and replay. Only Belay dismisses it.
+    let runId = attach, tries = 0, announced = false;
+    for (;;) {
     try {
-      const res = await fetch('/api/swarm', {
-        method: 'POST', signal: ctrl.signal,
-        headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
-        body: JSON.stringify({ message }),
-      });
+      const res = runId
+        ? await fetch('/api/swarm/attach?id=' + encodeURIComponent(runId), { signal: ctrl.signal })
+        : await fetch('/api/swarm', {
+          method: 'POST', signal: ctrl.signal,
+          headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
+          body: JSON.stringify({ message, label: show || message }),
+        });
+      if (res.status === 409 && !runId) {
+        const j = await res.json().catch(() => ({}));
+        if (j.id) { runId = j.id; sys('The council is already sitting on another question, sir; following that one.'); continue; }
+      }
       if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+      tries = 0;
       const reader = res.body.getReader(), dec = new TextDecoder();
       let buf = '';
       for (;;) {
@@ -960,7 +973,14 @@
           const line = (chunk.match(/^data: (.*)$/m) || [])[1];
           if (!ev || !line) continue;
           let d; try { d = JSON.parse(line); } catch (_) { continue; }
-          if (ev === 'swarm') { d.agents.forEach(card); finalWho.textContent = `The Verdict · weighed by ${d.judge.charAt(0).toUpperCase() + d.judge.slice(1)}`; }
+          if (ev === 'run') {
+            runId = d.id;
+            store.set('swarmRun', { id: d.id, seen: false });
+            if (attach && !announced) box.before(userLine('', d.label || d.request));
+            announced = true;
+            if (d.replay) { grid.innerHTML = ''; for (const k of Object.keys(cards)) delete cards[k]; final = ''; finalEl.innerHTML = '<span class="thinking-dots">the council deliberates</span>'; }
+          } else if (ev === 'done') { finished = true; }
+          else if (ev === 'swarm') { d.agents.forEach(card); finalWho.textContent = `The Verdict · weighed by ${d.judge.charAt(0).toUpperCase() + d.judge.slice(1)}`; }
           else if (ev === 'agent') {
             const c = card(d.agent);
             if (d.ev === 'text') { c.text += d.text; $('.a-body', c).innerHTML = md(c.text); $('em', c).textContent = 'speaking'; }
@@ -980,16 +1000,28 @@
           }
         }
       }
+      if (finished) break;
     } catch (e) {
-      if (e.name === 'AbortError') sys('Swarm aborted.');
-      else { hadError = true; addMsg('err', '', esc(e.message)); }
+      if (e.name === 'AbortError') {
+        stopped = true;
+        if (runId) post('/api/swarm/stop', { id: runId }).catch(() => {});
+        sys('Council dismissed.'); break;
+      }
+      if (!runId || /no longer on record/.test(e.message)) { hadError = true; addMsg('err', '', esc(e.message)); break; }
     }
+    // The stream ended early: the connection dropped, the council carries on.
+    if (++tries > 60) { hadError = true; addMsg('err', '', 'I have lost touch with the council, sir. Reload the page to reconnect.'); break; }
+    finalEl.innerHTML = '<span class="thinking-dots">connection lost; the council carries on, reconnecting</span>';
+    await new Promise((r) => setTimeout(r, 3000));
+    if (ctrl.signal.aborted) { stopped = true; post('/api/swarm/stop', { id: runId }).catch(() => {}); sys('Council dismissed.'); break; }
+    }
+    if (runId && (finished || stopped)) store.set('swarmRun', { id: runId, seen: true });
     finalEl.classList.remove('cursor');
     state.busy = false; state.abort = null;
     $('#send').hidden = false; $('#stop').hidden = true;
     setCore(hadError ? 'error' : 'idle');
     if (hadError) setTimeout(() => setCore('idle'), 2500);
-    (final ? speak(final) : Promise.resolve()).then(resumeWake);
+    (final && !stopped ? speak(final) : Promise.resolve()).then(resumeWake);
   }
 
   // ------------------------------------------------------------ document review
@@ -1811,6 +1843,13 @@
   });
 
   // A team build still running on the server (or finished while this page was away): show it.
+  async function resumeSwarm() {
+    let r; try { r = (await api('/api/swarm/current')).run; } catch (_) { return; }
+    if (!r || state.busy) return;
+    const mine = store.get('swarmRun', null);
+    if (r.done && !(mine && mine.id === r.id && !mine.seen)) return;
+    runSwarm(null, { attach: r.id });
+  }
   async function resumeTeam() {
     let r; try { r = (await api('/api/team/current')).run; } catch (_) { return; }
     if (!r || state.busy) return;
@@ -1881,7 +1920,7 @@
     connectEvents();
     showView(store.get("view", "study"));
     loadSuggestions();
-    resumeTeam();
+    resumeTeam().then(() => resumeSwarm());
     if (s && !s.features?.spotify) $('#proto-music').hidden = true;
     await line('All is in order, sir.', 'ok', 420); bar.style.width = '100%';
     $('#boot').classList.add('gone');

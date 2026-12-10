@@ -1898,75 +1898,96 @@ function readOnlyCodeArgs(provider, prompt) {
 const BUILDERS = { claude: buildClaude, codex: buildCodex, gemini: buildGemini, grok: buildGrok };
 const buildArgsFor = (provider, prompt) => BUILDERS[provider](prompt, null, 'code').args;
 
-// ---------------------------------------------------------------- team runs survive the HUD
-// A team build runs on its own, not tied to the browser's connection. Its events are kept
-// (and saved to .state/team-run.json), so a reload or dropped connection just re-attaches.
-const teamRuns = {
-  runs: new Map(),
-  create(request, label) {
-    const run = {
-      id: 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-      request, label, startedAt: Date.now(), done: false, events: [], listeners: new Set(), stop: () => {},
-    };
-    run.emit = (event, data) => {
-      const last = run.events[run.events.length - 1];
-      // Streamed text arrives in tiny pieces: keep it as one event per burst.
-      if (event === 'stage-ev' && data.ev === 'text' && last && last.event === 'stage-ev' && last.data.ev === 'text' && last.data.id === data.id) last.data = { ...last.data, text: last.data.text + data.text };
-      else if (event === 'stage-pulse') { /* live only */ } else run.events.push({ event, data });
-      for (const res of run.listeners) if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      this.persist(run);
-    };
-    run.end = () => {
-      if (run.done) return;
-      run.done = true; run.endedAt = Date.now();
-      for (const res of run.listeners) if (!res.writableEnded) res.end();
-      run.listeners.clear();
-      this.persist(run, true);
-      // Keep finished runs a while so a late reload still gets the result.
-      setTimeout(() => this.runs.delete(run.id), 6 * 3600000).unref();
-    };
-    this.runs.set(run.id, run);
-    return run;
-  },
-  saveTimer: null,
-  persist(run, now = false) {
-    const write = () => writeState('team-run', { id: run.id, request: run.request, label: run.label, startedAt: run.startedAt, done: run.done, endedAt: run.endedAt || null, events: run.events.slice(-3000) });
-    clearTimeout(this.saveTimer);
-    if (now) write(); else this.saveTimer = setTimeout(write, 2000);
-  },
-  // The newest run: live in memory, or the one saved before a server restart.
-  latest() {
-    const live = [...this.runs.values()].sort((a, b) => b.startedAt - a.startedAt)[0];
-    if (live) return live;
-    const saved = readState('team-run', null);
-    if (!saved) return null;
-    if (!saved.done) { // the server restarted mid-build: its engines are gone
-      saved.events.push({ event: 'team-note', data: { text: 'JARVIS restarted during this build, so it was interrupted. The project folder keeps whatever was made; ask the team to finish it.', level: 'warn', at: Date.now() } });
-      saved.events.push({ event: 'team-done', data: { ok: false, error: 'Interrupted by a JARVIS restart.' } });
-      saved.done = true; saved.endedAt = Date.now();
-      writeState('team-run', saved);
-    }
-    return { ...saved, listeners: new Set(), restored: true };
-  },
-  get(id) { const l = this.runs.get(id) || this.latest(); return l && l.id === id ? l : null; },
-  // Stream a run to one HUD: everything so far, then live events until it ends.
-  attach(run, req, res) {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
-    res.write(`event: run\ndata: ${JSON.stringify({ id: run.id, request: run.request, label: run.label, startedAt: run.startedAt, done: run.done, replay: run.events.length })}\n\n`);
-    for (const e of run.events) res.write(`event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
-    if (run.done) return res.end();
-    run.listeners.add(res);
-    const hb = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n'); }, 15000);
-    res.on('close', () => { clearInterval(hb); run.listeners.delete(res); }); // the build keeps going
-  },
-  summary(run) { return run && { id: run.id, request: run.request, label: run.label, startedAt: run.startedAt, done: run.done, endedAt: run.endedAt || null }; },
-};
+// ---------------------------------------------------------------- runs that survive the HUD
+// Team builds and council (swarm) runs go on by themselves, not tied to the browser's
+// connection. Their events are kept (and saved to .state/<name>.json), so a reload or a
+// dropped connection just re-attaches and replays them.
+//   name         state file      prefix    run id prefix
+//   merge(l, e)  merge a streamed text piece into the last event (one event per burst)
+//   live         events sent but not kept (pulses)
+//   interrupted  events to add when the server restarted mid-run
+function runStore({ name, prefix, merge, live = [], interrupted }) {
+  return {
+    runs: new Map(),
+    create(request, label) {
+      const run = {
+        id: prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        request, label, startedAt: Date.now(), done: false, events: [], listeners: new Set(), stop: () => {},
+      };
+      run.emit = (event, data) => {
+        const last = run.events[run.events.length - 1];
+        if (live.includes(event)) { /* live only */ }
+        else if (last && last.event === event && merge(last.data, data)) last.data = { ...last.data, text: last.data.text + data.text };
+        else run.events.push({ event, data });
+        for (const res of run.listeners) if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        this.persist(run);
+      };
+      run.end = () => {
+        if (run.done) return;
+        run.done = true; run.endedAt = Date.now();
+        for (const res of run.listeners) if (!res.writableEnded) res.end();
+        run.listeners.clear();
+        this.persist(run, true);
+        // Keep finished runs a while so a late reload still gets the result.
+        setTimeout(() => this.runs.delete(run.id), 6 * 3600000).unref();
+      };
+      this.runs.set(run.id, run);
+      return run;
+    },
+    running() { return [...this.runs.values()].find((r) => !r.done) || null; },
+    saveTimer: null,
+    persist(run, now = false) {
+      const write = () => writeState(name, { id: run.id, request: run.request, label: run.label, startedAt: run.startedAt, done: run.done, endedAt: run.endedAt || null, events: run.events.slice(-3000) });
+      clearTimeout(this.saveTimer);
+      if (now) write(); else this.saveTimer = setTimeout(write, 2000);
+    },
+    // The newest run: live in memory, or the one saved before a server restart.
+    latest() {
+      const mem = [...this.runs.values()].sort((a, b) => b.startedAt - a.startedAt)[0];
+      if (mem) return mem;
+      const saved = readState(name, null);
+      if (!saved) return null;
+      if (!saved.done) { // the server restarted mid-run: its engines are gone
+        saved.events.push(...interrupted());
+        saved.done = true; saved.endedAt = Date.now();
+        writeState(name, saved);
+      }
+      return { ...saved, listeners: new Set(), restored: true };
+    },
+    get(id) { const l = this.runs.get(id) || this.latest(); return l && l.id === id ? l : null; },
+    stop(id) { const r = this.runs.get(String(id || '')); if (r) r.stop(); return { ok: !!r }; },
+    // Stream a run to one HUD: everything so far, then live events until it ends.
+    attach(run, req, res) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
+      res.write(`event: run\ndata: ${JSON.stringify({ id: run.id, request: run.request, label: run.label, startedAt: run.startedAt, done: run.done, replay: run.events.length })}\n\n`);
+      for (const e of run.events) res.write(`event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
+      if (run.done) return res.end();
+      run.listeners.add(res);
+      const hb = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n'); }, 15000);
+      res.on('close', () => { clearInterval(hb); run.listeners.delete(res); }); // the run keeps going
+    },
+    summary(run) { return run && { id: run.id, request: run.request, label: run.label, startedAt: run.startedAt, done: run.done, endedAt: run.endedAt || null }; },
+  };
+}
+const teamRuns = runStore({
+  name: 'team-run', prefix: 't', live: ['stage-pulse'],
+  merge: (l, d) => l.ev === 'text' && d.ev === 'text' && l.id === d.id,
+  interrupted: () => [
+    { event: 'team-note', data: { text: 'JARVIS restarted during this build, so it was interrupted. The project folder keeps whatever was made; ask the team to finish it.', level: 'warn', at: Date.now() } },
+    { event: 'team-done', data: { ok: false, error: 'Interrupted by a JARVIS restart.' } },
+  ],
+});
+const swarmRuns = runStore({
+  name: 'swarm-run', prefix: 's',
+  merge: (l, d) => l.ev === 'text' && d.ev === 'text' && l.agent === d.agent,
+  interrupted: () => [{ event: 'final', data: { ev: 'error', message: 'JARVIS restarted before the council finished. Ask again.' } }, { event: 'done', data: {} }],
+});
 
 async function handleTeam(req, res, body) {
   const request = String(body.message || '').trim();
   if (!request) return sendJson(res, 400, { error: 'empty request' });
   if (!PROVIDERS.some(engineOn)) return sendJson(res, 503, { error: 'No AI engines are available.' });
-  const running = [...teamRuns.runs.values()].find((r) => !r.done);
+  const running = teamRuns.running();
   if (running) return sendJson(res, 409, { error: 'A team build is already running. Open the Workshop to follow it, or stop it first.', id: running.id });
   const run = teamRuns.create(request, String(body.label || '').slice(0, 100));
   teamJob(run, body).catch((e) => { log('Team build failed: ' + e.message); run.emit('team-done', { ok: false, error: e.message }); }).finally(() => run.end());
@@ -2186,14 +2207,20 @@ async function handleSwarm(req, res, body) {
   const wanted = Array.isArray(body.agents) ? body.agents.filter((p) => PROVIDERS.includes(p)) : PROVIDERS;
   const agents = wanted.filter(engineOn);
   if (!agents.length) return sendJson(res, 503, { error: 'No AI engines are installed.' });
-  const judge = BIN[CFG.swarmJudge] ? CFG.swarmJudge : agents[0];
+  const running = swarmRuns.running();
+  if (running) return sendJson(res, 409, { error: 'The council is already sitting on another question.', id: running.id });
+  // The council sits on the server: a reload or dropped connection does not lose its answers.
+  const run = swarmRuns.create(message, String(body.label || '').slice(0, 100));
+  swarmJob(run, message, agents).catch((e) => { log('Council failed: ' + e.message); run.emit('final', { ev: 'error', message: e.message }); run.emit('done', {}); }).finally(() => run.end());
+  swarmRuns.attach(run, req, res);
+}
 
-  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
-  const send = (event, data) => { if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+async function swarmJob(run, message, agents) {
+  const judge = BIN[CFG.swarmJudge] ? CFG.swarmJudge : agents[0];
+  const send = run.emit;
   const children = [];
   let aborted = false;
-  res.on('close', () => { if (!res.writableFinished) { aborted = true; for (const c of children) c.kill('SIGTERM'); } });
-  const heartbeat = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n'); }, 15000);
+  run.stop = () => { if (aborted || run.done) return; aborted = true; log('SWARM ▸ stopped by request'); for (const c of children) c.kill('SIGTERM'); send('final', { ev: 'error', message: 'The council was dismissed at your request.' }); send('done', {}); };
   const timeout = CFG.swarmTimeoutMinutes * 60000;
 
   log(`SWARM ▸ ${message.slice(0, 80)}  (${agents.join(', ')}; judge ${judge})`);
@@ -2207,7 +2234,7 @@ async function handleSwarm(req, res, body) {
     return p.then((r) => { send('agent-done', { agent, ok: !r.error || !!r.text, error: r.error }); return { agent, ...r }; });
   }));
   const answered = results.filter((r) => r.text);
-  if (aborted) { clearInterval(heartbeat); return; }
+  if (aborted) return;
 
   // 2. The judge merges them.
   if (answered.length > 1) {
@@ -2231,9 +2258,7 @@ async function handleSwarm(req, res, body) {
   } else {
     send('final', { ev: 'error', message: 'No agent returned an answer. Check that each CLI is signed in.' });
   }
-  clearInterval(heartbeat);
   send('done', {});
-  res.end();
 }
 
 // ---------------------------------------------------------------- the suggestion box
@@ -2707,6 +2732,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/memory') return sendJson(res, 200, { file: CFG.memoryFile, items: memory.items() });
     if (req.method === 'GET' && p === '/api/convos') return sendJson(res, 200, { items: convos.list() });
     if (req.method === 'GET' && p === '/api/convo') { const c = convos.get(url.searchParams.get('id')); return c ? sendJson(res, 200, c) : sendJson(res, 404, { error: 'no such conversation' }); }
+    if (req.method === 'GET' && p === '/api/swarm/current') return sendJson(res, 200, { run: swarmRuns.summary(swarmRuns.latest()) });
+    if (req.method === 'GET' && p === '/api/swarm/attach') {
+      const run = swarmRuns.get(url.searchParams.get('id') || '');
+      return run ? swarmRuns.attach(run, req, res) : sendJson(res, 404, { error: 'That council is no longer on record.' });
+    }
     if (req.method === 'GET' && p === '/api/team/current') return sendJson(res, 200, { run: teamRuns.summary(teamRuns.latest()) });
     if (req.method === 'GET' && p === '/api/team/attach') {
       const run = teamRuns.get(url.searchParams.get('id') || '');
@@ -2729,7 +2759,8 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/convos/delete') return sendJson(res, 200, convos.remove(body.id));
       if (p === '/api/swarm') return await handleSwarm(req, res, body);
       if (p === '/api/team') return await handleTeam(req, res, body);
-      if (p === '/api/team/stop') { const r = teamRuns.runs.get(String(body.id || '')); if (r) r.stop(); return sendJson(res, 200, { ok: !!r }); }
+      if (p === '/api/team/stop') return sendJson(res, 200, teamRuns.stop(body.id));
+      if (p === '/api/swarm/stop') return sendJson(res, 200, swarmRuns.stop(body.id));
       if (p === '/api/review') return sendJson(res, 200, await reviewPrompt(body));
       if (p === '/api/correct') return sendJson(res, 200, await correctDocument(body));
       if (p === '/api/share') return sendJson(res, 200, await shareProject(body));
