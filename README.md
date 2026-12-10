@@ -37,6 +37,8 @@ Both tools run **inside your vault folder**, so they read and follow `CLAUDE.md`
 
 ## What's on screen
 
+- **Engine health**: the CLAUDE / CODEX / GEMINI / GROK pills at the top show a green dot when the engine is up, red when it is down or signed out, grey when not checked yet. JARVIS checks every engine with a tiny prompt each hour while idle (`healthCheckMinutes`, 0 turns it off), and every real run updates it too: a sign-in error marks the engine down at once, the next success marks it up. Hover a pill for the reason, click one to check them all now. Engines that are down are left out of Team builds, the Workshop, the Council, the Suggestion Box and AUTO (if every engine looks down, JARVIS tries them anyway). `GET /health` (or `/api/engine-health`, add `?fresh=1` to check now) returns the same as JSON.
+
 - **Look**: the HUD uses **Liquid Glass** by default: Apple-style frosted glass panels over a slowly drifting colour wallpaper, capsule buttons, message bubbles, and it follows your Mac's light or dark appearance. Switch to **Ink & Paper** or **Green Leather** with the picker in the Study header (remembered in this browser). Themes live in `public/glass.css`, `public/ink.css` and `public/gentleman.css`.
 
 - **Comms console**: chat with Claude, Codex, Gemini or Grok (use the toggle). Replies stream in live, and each file the AI reads or edits shows as an amber line. The conversation continues until you press **NEW SESSION**.
@@ -129,6 +131,7 @@ Replies are spoken by **Kokoro**, a free neural voice model that runs entirely o
 | `routinesFolder` | Where routine answers are filed (default `Resources/Routines`) |
 | `mailWatch` | Look for important unread email during the calendar check (default `true`) |
 | `uploadKeepDays` | Days to keep uploaded documents and pictures in `uploads/` (default 30) |
+| `healthCheckMinutes` | How often to check every engine is signed in and answering, while idle (default 60; 0 = only on demand) |
 | `weeklySuggestions` | Ask every AI for improvement ideas once a week when idle (default `true`) |
 | `reviewTimeoutMinutes` / `stallMinutes` | Team builds: time limit per reviewer (default 12) and how long any stage may go silent before it is stopped (default 12) |
 | `deliverablesFolder` | Where deliverables folders are made (default `~/Documents/JARVIS Deliverables`) |

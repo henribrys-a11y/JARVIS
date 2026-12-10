@@ -81,6 +81,7 @@ function loadConfig() {
     calendarToolPrefix: c.calendarToolPrefix || 'mcp__claude_ai_Google_Calendar__',
     autoBriefing: c.autoBriefing !== false,
     alertMinutes: Number(c.alertMinutes ?? 10),
+    healthCheckMinutes: Number(c.healthCheckMinutes ?? 60),
     agendaRefreshMinutes: Math.max(15, Number(c.agendaRefreshMinutes || 60)),
     agendaModel: c.agendaModel || 'haiku',
     notifications: c.notifications !== false,
@@ -1410,7 +1411,7 @@ async function handleChat(req, res, body) {
   child.on('close', (code, signal) => {
     finished = true;
     if (convoId && gotResult && !sawError && replyText.trim()) convos.add(convoId, { provider, ws, user: (String(body.shown || '').trim().slice(0, 20000) || message) + (images.length ? ` [${images.length} image${images.length > 1 ? 's' : ''} attached]` : ''), reply: replyText.trim() });
-    if (signal !== 'SIGTERM' || gotResult) ledger.add({ provider, mode: 'single', ws, ok: gotResult && code === 0 && !sawError, ms: Date.now() - t0 });
+    if (signal !== 'SIGTERM' || gotResult) { ledger.add({ provider, mode: 'single', ws, ok: gotResult && code === 0 && !sawError, ms: Date.now() - t0 }); health.observe(provider, gotResult && code === 0 && !sawError, stderr); }
     clearInterval(heartbeat);
     clearTimeout(killer);
     noteCache.at = 0;
@@ -1642,6 +1643,66 @@ const ledger = {
 };
 ledger.load();
 
+// ---------------------------------------------------------------- engine health: up or down
+// Each engine is "up", "down" or "unknown". A failed health check, or a run that fails with a
+// sign-in error, marks it down; any successful run or check marks it up again. Engines that are
+// down are left out of Team builds, the Workshop, the council and AUTO. Checked every
+// healthCheckMinutes (default 60) while JARVIS is idle, and on demand.
+const AUTH_RE = /not (logged|signed) in|log ?in again|please (log|sign) ?in|unauthori[sz]ed|\b401\b|\b403\b|invalid (api )?key|credential|token (has )?expired|session expired|authenticat/i;
+const health = {
+  state: readState('health', {}),
+  checking: null,
+  save() { writeState('health', this.state); broadcast('health', this.view()); },
+  set(p, status, why = '', via = 'run') {
+    const prev = this.state[p];
+    this.state[p] = { status, why: String(why || '').slice(0, 300), via, at: Date.now() };
+    if (!prev || prev.status !== status) { log(`HEALTH ▸ ${p} ${status}${why ? ': ' + String(why).slice(0, 120) : ''}`); this.save(); }
+    else writeState('health', this.state);
+  },
+  fromDoctor(p, r) {
+    if (!BIN[p] || !engineOn(p)) return this.set(p, 'off', r.error, 'check');
+    this.set(p, r.ok ? 'up' : 'down', r.ok ? '' : (AUTH_RE.test(r.error) ? 'signed out: ' : '') + r.error, 'check');
+  },
+  // Every real run reports here: success proves it is up; a sign-in error proves it is down.
+  observe(p, ok, err = '') {
+    if (!PROVIDERS.includes(p)) return;
+    if (ok) { if (this.state[p]?.status !== 'up') this.set(p, 'up'); else this.state[p].at = Date.now(); }
+    else if (AUTH_RE.test(String(err))) this.set(p, 'down', 'signed out: ' + String(err).split('\n').filter(Boolean).slice(-1)[0]);
+  },
+  down(p) { return this.state[p]?.status === 'down' || ledger.resting(p); },
+  view() {
+    const engines = {};
+    for (const p of PROVIDERS) {
+      const h = this.state[p] || {};
+      const status = !BIN[p] ? 'missing' : !engineOn(p) ? 'off' : ledger.resting(p) && h.status !== 'down' ? 'resting' : h.status || 'unknown';
+      engines[p] = { status, why: status === 'resting' ? 'failed twice running in the last 20 minutes' : h.why || '', at: h.at || null, via: h.via || null };
+    }
+    const doc = readState('doctor', null);
+    return { engines, checkedAt: doc ? doc.at : null, checking: !!this.checking };
+  },
+  async check(reason = '') {
+    if (!this.checking) {
+      log(`HEALTH ▸ checking every engine${reason ? ` (${reason})` : ''}`);
+      broadcast('health', { ...this.view(), checking: true });
+      this.checking = doctor().catch((e) => log('Health check failed: ' + e.message)).finally(() => { this.checking = null; broadcast('health', this.view()); });
+    }
+    await this.checking;
+    return this.view();
+  },
+  maybeCheck() {
+    if (!CFG.healthCheckMinutes || this.checking || busyCount()) return;
+    const doc = readState('doctor', null);
+    if (!doc || Date.now() - doc.at > CFG.healthCheckMinutes * 60000) this.check('scheduled');
+  },
+};
+// Engines fit for work: installed, switched on and not down. If every engine looks down, use
+// them all anyway rather than refuse (the check may be stale).
+function enginesUp(list = PROVIDERS) {
+  const on = list.filter(engineOn);
+  const up = on.filter((p) => !health.down(p));
+  return up.length ? up : on;
+}
+
 // ---------------------------------------------------------------- the doctor: is every engine signed in?
 // Sends each engine a tiny prompt in parallel and reports who answers.
 async function doctor() {
@@ -1664,6 +1725,7 @@ async function doctor() {
   }));
   const report = { at: Date.now(), results };
   writeState('doctor', report);
+  for (const p of PROVIDERS) health.fromDoctor(p, results[p], report.at);
   log('DOCTOR ▸ ' + PROVIDERS.map((p) => `${p}:${results[p].ok ? 'ok' : 'FAIL'}`).join(' '));
   return report;
 }
@@ -1793,7 +1855,7 @@ function keywordRoute(message, avail) {
 
 async function routeRequest(message, last) {
   const on = PROVIDERS.filter(engineOn);
-  const fresh = on.filter((p) => !ledger.resting(p)); // skip engines that just failed twice running
+  const fresh = on.filter((p) => !health.down(p)); // skip engines that are down or just failed twice running
   const avail = fresh.length ? fresh : on;
   if (!avail.length) throw httpError(503, 'No AI engines are installed.');
   const quick = heuristicRoute(message, avail);
@@ -1996,7 +2058,8 @@ async function handleTeam(req, res, body) {
 
 async function teamJob(run, body) {
   const request = run.request;
-  const avail = PROVIDERS.filter(engineOn);
+  const avail = enginesUp();
+  const benched = PROVIDERS.filter((p) => engineOn(p) && !avail.includes(p));
   const has = (e) => avail.includes(e);
   const lead = has('claude') ? 'claude' : avail[0];
   const builder = has('codex') ? 'codex' : lead;
@@ -2022,6 +2085,7 @@ async function teamJob(run, body) {
     { id: 'fix', role: 'Lead', agent: lead },
   ];
   send('team', { stages });
+  if (benched.length) send('team-note', { text: `${benched.map((p) => `${p} (${health.view().engines[p].why || 'down'})`).join(', ')} ${benched.length === 1 ? 'is' : 'are'} down, so the team works without ${benched.length === 1 ? 'it' : 'them'}.`, level: 'warn', at: Date.now() });
   log(`TEAM ▸ ${existing ? `[improve ${existing}] ` : ''}${request.slice(0, 80)}  (plan ${lead}, build ${builder}, review ${reviewers.join('+')})`);
 
   // Each stage reports its time limit, then a pulse every 15 s (elapsed, time since its last
@@ -2191,7 +2255,7 @@ function runAgent(provider, args, emit, timeoutMs, cwd = CFG.vault, mode = null,
       clearTimeout(timer); if (idle) clearInterval(idle);
       if (done) return; done = true;
       if (!text.trim() && !error) error = stderr.trim().split('\n').slice(-2).join(' ') || 'no answer';
-      if (mode) ledger.add({ provider, mode, ok: !error && !!text.trim(), ms: Date.now() - t0 });
+      if (mode) { ledger.add({ provider, mode, ok: !error && !!text.trim(), ms: Date.now() - t0 }); health.observe(provider, !error && !!text.trim(), `${error}\n${stderr}`); }
       resolve({ text: text.trim(), error });
     });
     runAgent.children.add(child);
@@ -2205,7 +2269,7 @@ async function handleSwarm(req, res, body) {
   const message = String(body.message || '').trim();
   if (!message) return sendJson(res, 400, { error: 'empty message' });
   const wanted = Array.isArray(body.agents) ? body.agents.filter((p) => PROVIDERS.includes(p)) : PROVIDERS;
-  const agents = wanted.filter(engineOn);
+  const agents = enginesUp(wanted);
   if (!agents.length) return sendJson(res, 503, { error: 'No AI engines are installed.' });
   const running = swarmRuns.running();
   if (running) return sendJson(res, 409, { error: 'The council is already sitting on another question.', id: running.id });
@@ -2293,7 +2357,7 @@ const suggestions = {
   // Ask every engine (in parallel) for up to three improvements.
   gather(reason = '') {
     if (this.running) return this.running;
-    const agents = PROVIDERS.filter(engineOn);
+    const agents = enginesUp();
     if (!agents.length) return Promise.resolve(this.view());
     let tail = '';
     try { tail = fs.readFileSync(path.join(ROOT, 'logs', 'jarvis.log'), 'utf8').split('\n').filter((l) => /fail|error|could not|timed out|refus|denied/i.test(l)).slice(-25).join('\n'); } catch (_) {}
@@ -2398,11 +2462,13 @@ const agenda = {
             location: e.location ? String(e.location).slice(0, 140) : '',
           })).sort((a, b) => new Date(a.start) - new Date(b.start));
           this.data = { fetchedAt: Date.now(), triedAt: Date.now(), events, mail: mailList, error: null };
+          health.observe('claude', true);
           log(`Agenda refreshed: ${events.length} event${events.length === 1 ? '' : 's'}${mailList ? `, ${mailList.length} important email${mailList.length === 1 ? '' : 's'}` : ''}${reason ? ` (${reason})` : ''}`);
           if (mailList) alerts.newMail(mailList);
         } catch (e) {
           const why = (e.message || 'failed').slice(0, 200);
           this.data = { ...this.data, triedAt: Date.now(), error: why };
+          health.observe('claude', false, `${why}\n${err}`); // a sign-in failure here marks Claude down
           log(`Agenda refresh failed: ${why}${err.trim() ? ' | ' + err.trim().split('\n').pop() : ''}`);
         }
         writeState('agenda', this.data);
@@ -2678,7 +2744,7 @@ const server = http.createServer(async (req, res) => {
     }
     const p = url.pathname;
 
-    if (req.method === 'GET' && !p.startsWith('/api/')) return serveStatic(req, res, p);
+    if (req.method === 'GET' && !p.startsWith('/api/') && p !== '/health') return serveStatic(req, res, p);
 
     if (req.method === 'GET' && p === '/api/status') {
       return sendJson(res, 200, {
@@ -2694,6 +2760,7 @@ const server = http.createServer(async (req, res) => {
         today: today(),
         previewPort: PREVIEW_PORT,
         resting: PROVIDERS.filter((x) => ledger.resting(x)),
+        health: health.view(),
         build: hudBuild(),
         autoFallback: CFG.autoFallback,
         features: { spotify: HAS_SPOTIFY, snapshots: CFG.vaultSnapshots, autoBriefing: CFG.autoBriefing, alertMinutes: CFG.alertMinutes },
@@ -2732,6 +2799,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/memory') return sendJson(res, 200, { file: CFG.memoryFile, items: memory.items() });
     if (req.method === 'GET' && p === '/api/convos') return sendJson(res, 200, { items: convos.list() });
     if (req.method === 'GET' && p === '/api/convo') { const c = convos.get(url.searchParams.get('id')); return c ? sendJson(res, 200, c) : sendJson(res, 404, { error: 'no such conversation' }); }
+    if (req.method === 'GET' && (p === '/api/engine-health' || p === '/health')) {
+      return sendJson(res, 200, url.searchParams.get('fresh') ? await health.check('asked') : health.view());
+    }
     if (req.method === 'GET' && p === '/api/swarm/current') return sendJson(res, 200, { run: swarmRuns.summary(swarmRuns.latest()) });
     if (req.method === 'GET' && p === '/api/swarm/attach') {
       const run = swarmRuns.get(url.searchParams.get('id') || '');
@@ -2778,7 +2848,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/memory/add') return sendJson(res, 200, await memory.add(body.text));
       if (p === '/api/memory/forget') return sendJson(res, 200, await memory.forget(body.line, body.text));
-      if (p === '/api/doctor') return sendJson(res, 200, await doctor());
+      if (p === '/api/doctor') { await health.check('roll call'); return sendJson(res, 200, readState('doctor', null)); }
       if (p === '/api/routines/add') return sendJson(res, 200, await routines.addFromText(body.message));
       if (p === '/api/routines/remove' || p === '/api/routines/toggle') {
         const i = Number(body.id);
@@ -2862,6 +2932,8 @@ server.listen(PORT, '127.0.0.1', () => {
   fs.mkdirSync(CONVO_DIR, { recursive: true });
   setInterval(() => convos.summariseIdle(), 5 * 60000);
   setInterval(() => suggestions.maybeWeekly(), 30 * 60000);
+  setTimeout(() => health.maybeCheck(), 90000);
+  setInterval(() => health.maybeCheck(), 5 * 60000);
   setTimeout(housekeeping, 20000);
   setInterval(housekeeping, 6 * 3600000);
   if (CFG.vaultSnapshots && fs.existsSync(CFG.vault)) snap.commit('JARVIS started').catch((e) => log('Vault history unavailable: ' + e.message));

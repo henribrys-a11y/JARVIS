@@ -208,6 +208,7 @@
         $('#pill-' + p).classList.toggle('resting', resting);
         if (resting) { $('b', $('#pill-' + p)).textContent = 'resting'; $('#pill-' + p).title += ' — failed twice running; AUTO skips it for 20 minutes'; }
       }
+      if (s.health) renderHealth(s.health);
       if (s.stats) {
         $('#st-notes').textContent = s.stats.notes;
         $('#st-inbox').textContent = s.stats.inbox;
@@ -1743,6 +1744,36 @@
   }
   $('#undo').addEventListener('click', undoLast);
 
+  // ------------------------------------------------------------ engine health: a green or red dot per engine
+  // up = answered its last check or run; down = failed its check or was signed out; unknown = not checked yet.
+  function renderHealth(h) {
+    if (!h || !h.engines) return;
+    const cap = (x) => x.charAt(0).toUpperCase() + x.slice(1);
+    state.health = h;
+    for (const [p, e] of Object.entries(h.engines)) {
+      const el = $('#pill-' + p); if (!el) continue;
+      const up = e.status === 'up', down = e.status === 'down';
+      el.classList.remove('on', 'off', 'unknown', 'resting', 'checking');
+      el.classList.add(up ? 'on' : down || e.status === 'missing' || e.status === 'off' ? 'off' : e.status === 'resting' ? 'resting' : 'unknown');
+      if (h.checking) el.classList.add('checking');
+      $('b', el).textContent = h.checking && !up && !down ? 'checking' : { up: 'up', down: /signed out/.test(e.why) ? 'signed out' : 'down', resting: 'resting', missing: 'absent', off: 'off' }[e.status] || 'unchecked';
+      const when = e.at ? ` · ${e.via === 'check' ? 'checked' : 'last run'} ${ago(e.at)}` : '';
+      el.title = `${cap(p)}: ${e.status}${e.why ? ' — ' + e.why : ''}${when}${down ? '. Team, Workshop, council and AUTO leave it out until it answers again.' : ''}\nClick to check every engine now.`;
+    }
+    if (state.view === 'workshop') loadWorkshop();
+  }
+  $$('.status-row .pill:not(#pill-vault)').forEach((el) => {
+    el.style.cursor = 'pointer';
+    el.addEventListener('click', async () => {
+      toast('Checking every engine, sir…');
+      try {
+        const h = await api('/api/engine-health?fresh=1'); renderHealth(h);
+        const bad = Object.entries(h.engines).filter(([, e]) => e.status === 'down').map(([p]) => cap(p));
+        toast(bad.length ? `${bad.join(', ')} ${bad.length === 1 ? 'is' : 'are'} down, sir.` : 'Every engine answers, sir.', !!bad.length);
+      } catch (e) { toast(e.message, true); }
+    });
+  });
+
   // ------------------------------------------------------------ views: Study, Workshop, Suggestion Box
   function showView(v) {
     state.view = v; store.set('view', v);
@@ -1758,8 +1789,11 @@
   const wsLog = $('#ws-log');
   const cap = (p) => p.charAt(0).toUpperCase() + p.slice(1);
   async function loadWorkshop() {
-    const up = ['claude', 'codex', 'gemini', 'grok'].filter((p) => state.status?.[p]?.available && !(state.status.resting || []).includes(p));
-    $('#ws-staff').textContent = up.length ? `On duty: ${up.map(cap).join(', ')}` : 'No engines on duty';
+    const eng = state.health?.engines || {};
+    const isOut = (p) => ['down', 'resting'].includes(eng[p]?.status);
+    const up = ['claude', 'codex', 'gemini', 'grok'].filter((p) => state.status?.[p]?.available && !isOut(p));
+    const benched = ['claude', 'codex', 'gemini', 'grok'].filter((p) => state.status?.[p]?.available && isOut(p));
+    $('#ws-staff').textContent = (up.length ? `On duty: ${up.map(cap).join(', ')}` : 'No engines on duty') + (benched.length ? ` · down: ${benched.map(cap).join(', ')}` : '');
     let list = [];
     try { list = await api('/api/projects'); } catch (_) {}
     const sel = $('#ws-project'), keep = sel.value;
@@ -1864,6 +1898,7 @@
     const es = new EventSource('/api/events');
     // Reconnected after a server restart: refresh status (and notice an upgrade).
     es.addEventListener('open', () => { if (state.sseOpened) { loadStatus(); loadAgenda(); } state.sseOpened = true; });
+    es.addEventListener('health', (e) => { try { renderHealth(JSON.parse(e.data)); } catch (_) {} });
     es.addEventListener('suggestions', (e) => { try { renderSuggestions(JSON.parse(e.data)); } catch (_) {} });
     es.addEventListener('agenda', (e) => { try { state.agenda = JSON.parse(e.data); renderAgenda(state.agenda); } catch (_) {} });
     es.addEventListener('config', () => { loadStatus().then(renderVoicePicker); toast('Settings refreshed, sir.'); });

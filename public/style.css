@@ -522,3 +522,8 @@ table.ledger i.ok { color: var(--cyan); } table.ledger i.bad { color: var(--red)
 .agent-card.failed.why-timeout, .agent-card.failed.why-stalled { opacity: .8; }
 .team-note { font-size: 12.5px; padding: 3px 8px; border-left: 3px solid var(--muted); }
 .team-note.warn { border-left-color: var(--red); }
+
+/* engine health dots */
+.pill.unknown i { background: var(--muted); box-shadow: none; }
+.pill.off b { color: var(--red); }
+.pill.checking i { animation: blink 1s infinite; }
