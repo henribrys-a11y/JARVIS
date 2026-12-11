@@ -1759,7 +1759,7 @@
       el.classList.remove('on', 'off', 'unknown', 'resting', 'checking');
       el.classList.add(up ? 'on' : down || e.status === 'missing' || e.status === 'off' ? 'off' : e.status === 'resting' ? 'resting' : 'unknown');
       if (h.checking) el.classList.add('checking');
-      $('b', el).textContent = h.checking && !up && !down ? 'checking' : { up: 'up', down: /signed out/.test(e.why) ? 'signed out' : 'down', resting: 'resting', missing: 'absent', off: 'off' }[e.status] || 'unchecked';
+      $('b', el).textContent = h.checking && !up && !down ? 'checking' : { up: 'up', down: /^signed out/.test(e.why) ? 'signed out' : /^out of quota/.test(e.why) ? 'no quota' : 'down', resting: 'resting', missing: 'absent', off: 'off' }[e.status] || 'unchecked';
       const when = e.at ? ` · ${e.via === 'check' ? 'checked' : 'last run'} ${ago(e.at)}` : '';
       el.title = `${cap(p)}: ${e.status}${e.why ? ' — ' + e.why : ''}${when}${down ? '. Team, Workshop, council and AUTO leave it out until it answers again.' : ''}\nClick to check every engine now.`;
     }

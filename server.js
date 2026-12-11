@@ -1712,6 +1712,7 @@ ledger.load();
 // down are left out of Team builds, the Workshop, the council and AUTO. Checked every
 // healthCheckMinutes (default 60) while JARVIS is idle, and on demand.
 const AUTH_RE = /not (logged|signed) in|log ?in again|please (log|sign) ?in|unauthori[sz]ed|\b401\b|\b403\b|invalid (api )?key|credential|token (has )?expired|session expired|authenticat/i;
+const QUOTA_RE = /quota|usage limit|rate.?limit|limit reached|resets in|too many requests|\b429\b/i;
 const health = {
   state: readState('health', {}),
   checking: null,
@@ -1724,7 +1725,7 @@ const health = {
   },
   fromDoctor(p, r) {
     if (!BIN[p] || !engineOn(p)) return this.set(p, 'off', r.error, 'check');
-    this.set(p, r.ok ? 'up' : 'down', r.ok ? '' : (AUTH_RE.test(r.error) ? 'signed out: ' : '') + r.error, 'check');
+    this.set(p, r.ok ? 'up' : 'down', r.ok ? '' : (AUTH_RE.test(r.error) ? 'signed out: ' : QUOTA_RE.test(r.error) ? 'out of quota: ' : '') + r.error, 'check');
   },
   // Every real run reports here: success proves it is up; a sign-in error proves it is down.
   observe(p, ok, err = '') {
@@ -1755,7 +1756,10 @@ const health = {
   maybeCheck() {
     if (!CFG.healthCheckMinutes || this.checking || busyCount()) return;
     const doc = readState('doctor', null);
-    if (!doc || Date.now() - doc.at > CFG.healthCheckMinutes * 60000) this.check('scheduled');
+    // An engine that is down for a passing reason (timeout, network) gets another look after 10 minutes.
+    const blip = PROVIDERS.some((p) => this.state[p]?.status === 'down' && !/^(signed out|out of quota)/.test(this.state[p].why || ''));
+    const every = Math.min(CFG.healthCheckMinutes, blip ? 10 : Infinity) * 60000;
+    if (!doc || Date.now() - doc.at > every) this.check(blip ? 'recheck' : 'scheduled');
   },
 };
 // Engines fit for work: installed, switched on and not down. If every engine looks down, use
@@ -1781,8 +1785,15 @@ async function doctor() {
       grok: ['--output-format', 'streaming-json', '--permission-mode', 'dontAsk', '--no-alt-screen', ...(CFG.grokModel ? ['--model', CFG.grokModel] : []), '-p', prompt],
     }[p];
     const t0 = Date.now();
-    const r = await runAgent(p, args, () => {}, 120000, os.tmpdir());
-    const ok = !r.error && /\bok\b/i.test(r.text);
+    const once = () => runAgent(p, args, () => {}, 120000, os.tmpdir());
+    let r = await once();
+    let ok = !r.error && /\bok\b/i.test(r.text);
+    // One slow or dropped answer is not an outage: try once more before calling it down.
+    if (!ok && !AUTH_RE.test(r.error) && !QUOTA_RE.test(r.error)) {
+      await new Promise((d) => setTimeout(d, 15000));
+      r = await once();
+      ok = !r.error && /\bok\b/i.test(r.text);
+    }
     results[p] = { ok, ms: Date.now() - t0, error: ok ? '' : (r.error || `unexpected reply: ${r.text.slice(0, 80)}`).slice(0, 300) };
     ledger.add({ provider: p, mode: 'single', kind: 'doctor', ok, ms: Date.now() - t0 });
   }));
@@ -2308,11 +2319,12 @@ function runAgent(provider, args, emit, timeoutMs, cwd = CFG.vault, mode = null,
     });
     child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
     child.on('error', (e) => { error = e.message; });
-    const timer = setTimeout(() => { error = error || `timed out after ${Math.round(timeoutMs / 60000)} min`; child.kill('SIGTERM'); }, timeoutMs);
+    const hardKill = () => setTimeout(() => { if (!done) try { child.kill('SIGKILL'); } catch (_) {} }, 10000).unref();
+    const timer = setTimeout(() => { error = error || `timed out after ${Math.round(timeoutMs / 60000)} min`; child.kill('SIGTERM'); hardKill(); }, timeoutMs);
     // A stage that goes silent (stuck command, hung connection) is stopped instead of eating the whole time limit.
     child.stdout.on('data', () => { lastActivity = Date.now(); });
     const idle = idleMs ? setInterval(() => {
-      if (Date.now() - lastActivity > idleMs) { error = error || `stalled: no progress for ${Math.round(idleMs / 60000)} min`; child.kill('SIGTERM'); }
+      if (Date.now() - lastActivity > idleMs) { error = error || `stalled: no progress for ${Math.round(idleMs / 60000)} min`; child.kill('SIGTERM'); hardKill(); }
     }, 15000) : null;
     child.on('close', () => {
       clearTimeout(timer); if (idle) clearInterval(idle);
