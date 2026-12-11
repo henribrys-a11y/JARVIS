@@ -1506,8 +1506,11 @@
     for (const m of list) {
       const li = document.createElement('li');
       li.title = 'Click: JARVIS reads the thread, summarises it and suggests a reply';
-      li.innerHTML = `<span class="m-ico">✉</span><span><span class="a-title">${esc(m.from)}</span><span class="t-meta">${esc(m.subject)}${m.why ? ' · ' + esc(m.why) : ''}</span></span>`;
-      li.onclick = () => run(`Open the Gmail thread${m.id ? ` with id ${m.id}` : ''} from ${m.from} with the subject "${m.subject}" (use get_thread, or search_threads to find it). Summarise it in three lines and tell me whether it needs a reply. If it does, suggest a short reply and offer to save it as a draft. Do not send anything.`, { provider: 'claude', fresh: true, label: 'CORRESPONDENCE', show: `✉ ${m.from}: ${m.subject}` });
+      li.innerHTML = `<span class="m-ico">✉</span><span><span class="a-title">${esc(m.from)}${m.source === 'outlook' ? ' <small class="m-src">Outlook</small>' : ''}</span><span class="t-meta">${esc(m.subject)}${m.why ? ' · ' + esc(m.why) : ''}</span></span>`;
+      const how = m.source === 'outlook'
+        ? `Find the Outlook email from ${m.from} with the subject "${m.subject}" (use outlook_email_search${m.id ? `, message id ${m.id}` : ''}).`
+        : `Open the Gmail thread${m.id ? ` with id ${m.id}` : ''} from ${m.from} with the subject "${m.subject}" (use get_thread, or search_threads to find it).`;
+      li.onclick = () => run(`${how} Summarise it in three lines and tell me whether it needs a reply. If it does, suggest a short reply and offer to save it as a draft${m.source === 'outlook' ? ' in Outlook' : ''}. Do not send anything.`, { provider: 'claude', fresh: true, label: 'CORRESPONDENCE', show: `✉ ${m.source === 'outlook' ? '[Outlook] ' : ''}${m.from}: ${m.subject}` });
       ul.appendChild(li);
     }
   }

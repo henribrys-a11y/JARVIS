@@ -527,3 +527,4 @@ table.ledger i.ok { color: var(--cyan); } table.ledger i.bad { color: var(--red)
 .pill.unknown i { background: var(--muted); box-shadow: none; }
 .pill.off b { color: var(--red); }
 .pill.checking i { animation: blink 1s infinite; }
+.m-src { font-size: 10px; padding: 0 6px; border-radius: 999px; background: rgba(0, 120, 212, .14); color: #0078d4; font-weight: 600; }
