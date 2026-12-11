@@ -797,7 +797,10 @@ function applyCorrections(docXml, corrections, tracked) {
   return { xml: outXml + docXml.slice(last), applied, skipped };
 }
 
-function claudeJson(prompt, timeoutMs = 600000, model = CFG.claudeModel) {
+// One Claude call that must answer with a JSON object. Reads the object even when it is wrapped
+// in a code fence or prose, retries once if the reply is not usable, and reports Claude's own
+// error (usage limit, overload, sign-in) instead of a vague failure.
+function claudeJsonOnce(prompt, timeoutMs, model) {
   return new Promise((resolve, reject) => {
     const args = ['-p', '--output-format', 'json', '--max-turns', '2', '--tools', '', ...(model ? ['--model', model] : []), '--', prompt];
     const child = spawn(BIN.claude, args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
@@ -805,16 +808,69 @@ function claudeJson(prompt, timeoutMs = 600000, model = CFG.claudeModel) {
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
     child.on('error', reject);
-    const t = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('took too long')); }, timeoutMs);
+    const t = setTimeout(() => { child.kill('SIGTERM'); reject(Object.assign(new Error('took too long'), { final: true })); }, timeoutMs);
     child.on('close', () => {
       clearTimeout(t);
-      try {
-        const r = JSON.parse(out);
-        const txt = String(r.result || '');
-        resolve(JSON.parse(txt.slice(txt.indexOf('{'), txt.lastIndexOf('}') + 1)));
-      } catch (e) { reject(new Error('could not read the answer' + (err ? ': ' + err.trim().split('\n').pop() : ''))); }
+      const dump = (why) => { try { fs.writeFileSync(path.join(STATE_DIR, 'last-bad-answer.txt'), `${new Date().toISOString()} ${why}\nstderr: ${err}\n---\n${out.slice(0, 200000)}`); } catch (_) {} };
+      let r;
+      try { r = JSON.parse(out); } catch (_) {
+        dump('no JSON envelope');
+        const why = err.trim().split('\n').pop() || 'Claude gave no reply';
+        health.observe('claude', false, err);
+        return reject(Object.assign(new Error(why), { final: AUTH_RE.test(err) }));
+      }
+      const txt = String(r.result || '');
+      if (r.is_error || r.subtype && r.subtype !== 'success') {
+        dump('error result');
+        health.observe('claude', false, txt);
+        return reject(Object.assign(new Error(txt.slice(0, 300) || `Claude stopped (${r.subtype || 'error'})`), { final: AUTH_RE.test(txt) || /limit|quota/i.test(txt) }));
+      }
+      const parsed = parseJsonObject(txt);
+      if (parsed) { health.observe('claude', true); return resolve(parsed); }
+      dump('reply was not a JSON object');
+      reject(new Error('the reply was not in the expected format'));
     });
   });
+}
+// Models copy text from documents verbatim, including raw tabs and line breaks, which strict JSON
+// forbids inside strings. Escape control characters that sit inside string literals.
+function escapeControlInStrings(t) {
+  let out = '', inStr = false, esc = false;
+  for (const ch of t) {
+    if (inStr) {
+      if (esc) { esc = false; out += ch; continue; }
+      if (ch === '\\') { esc = true; out += ch; continue; }
+      if (ch === '"') { inStr = false; out += ch; continue; }
+      const c = ch.charCodeAt(0);
+      if (c < 0x20) { out += ch === '\n' ? '\\n' : ch === '\r' ? '\\r' : ch === '\t' ? '\\t' : '\\u' + c.toString(16).padStart(4, '0'); continue; }
+      out += ch;
+    } else { if (ch === '"') inStr = true; out += ch; }
+  }
+  return out;
+}
+// Find the JSON object in a model reply: the whole text, a ```json fence, or the outermost braces.
+function parseJsonObject(txt) {
+  const tries = [txt.trim()];
+  const fence = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) tries.push(fence[1].trim());
+  const a = txt.indexOf('{'), b = txt.lastIndexOf('}');
+  if (a >= 0 && b > a) tries.push(txt.slice(a, b + 1));
+  for (const raw of tries) {
+    const t = escapeControlInStrings(raw);
+    try { const v = JSON.parse(t); if (v && typeof v === 'object') return v; } catch (_) {}
+    try { const v = JSON.parse(t.replace(/,\s*([}\]])/g, '$1')); if (v && typeof v === 'object') return v; } catch (_) {} // trailing commas
+  }
+  return null;
+}
+async function claudeJson(prompt, timeoutMs = 600000, model = CFG.claudeModel) {
+  try { return await claudeJsonOnce(prompt, timeoutMs, model); } catch (e) {
+    if (e.final) throw e;
+    log(`Claude answer unusable (${e.message}); asking once more`);
+    await new Promise((r) => setTimeout(r, 3000));
+    try {
+      return await claudeJsonOnce(`${prompt}\n\nIMPORTANT: reply with ONE valid JSON object only: no prose, no code fence. Escape every double quote inside strings.`, timeoutMs, model);
+    } catch (e2) { throw new Error(`could not read the answer: ${e2.message}`); }
+  }
 }
 
 async function correctDocument({ id, notes }) {
