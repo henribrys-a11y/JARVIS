@@ -9,7 +9,7 @@
   };
 
   // The look of the HUD: Liquid Glass (default), Ink & Paper or Green Leather.
-  const THEMES = { glass: 'glass.css', ink: 'ink.css', gentleman: 'gentleman.css' };
+  const THEMES = { glass: 'glass.css', aurora: 'aurora.css', ink: 'ink.css', gentleman: 'gentleman.css' };
   function setTheme(t) {
     if (!THEMES[t]) t = 'glass';
     const link = document.getElementById('theme-css');
