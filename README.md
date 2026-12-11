@@ -1,6 +1,6 @@
 # J.A.R.V.I.S.
 
-> **School project.** Demo video: _(link coming)_ · [Design iterations](docs/DESIGN-ITERATIONS.md) · [Under the hood](docs/UNDER-THE-HOOD.md) · [Reflection](docs/REFLECTION.md) · [Demo script](docs/DEMO-SCRIPT.md)
+> **School project.** [Design iterations](docs/DESIGN-ITERATIONS.md) · [Under the hood](docs/UNDER-THE-HOOD.md) · [Reflection](docs/REFLECTION.md) · [Demo script](docs/DEMO-SCRIPT.md)
 
 ![JARVIS in Liquid Glass](docs/images/4-liquid-glass-light.jpg)
 
