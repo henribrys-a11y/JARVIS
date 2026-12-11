@@ -2,7 +2,7 @@
 
 # Reflection
 
-**What I wanted to make.** I wanted a personal assistant like JARVIS from Iron Man: one place where I can talk to AI about my own notes, calendar, email and school work. I also wanted to use the AI subscriptions I already had instead of paying for API keys. So the main question was whether a simple web page could control the official AI command-line tools on my Mac.
+**What I wanted to make.** I wanted a personal assistant like JARVIS from Iron Man: one place where I can talk to AI about my own notes, calendar, email and school work. I also wanted to use the AI subscriptions I already had instead of paying for API keys.
 
 **How it went.** The first version, at the end of November, was a 650-line server with a chat box. It worked, which surprised me, and after that the project kept growing. I added more engines (Codex, Gemini, Grok), a memory, my calendar and Gmail, voice, and later Outlook. The biggest step was the Workshop, where four AIs build a program together, each with its own role. It felt like managing a small team instead of using one chatbot.
 
