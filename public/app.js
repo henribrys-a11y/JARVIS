@@ -1749,7 +1749,7 @@
   function renderHealth(h) {
     if (!h || !h.engines) return;
     const cap = (x) => x.charAt(0).toUpperCase() + x.slice(1);
-    state.health = h;
+    state.engineHealth = h;
     for (const [p, e] of Object.entries(h.engines)) {
       const el = $('#pill-' + p); if (!el) continue;
       const up = e.status === 'up', down = e.status === 'down';
@@ -1789,7 +1789,7 @@
   const wsLog = $('#ws-log');
   const cap = (p) => p.charAt(0).toUpperCase() + p.slice(1);
   async function loadWorkshop() {
-    const eng = state.health?.engines || {};
+    const eng = state.engineHealth?.engines || {};
     const isOut = (p) => ['down', 'resting'].includes(eng[p]?.status);
     const up = ['claude', 'codex', 'gemini', 'grok'].filter((p) => state.status?.[p]?.available && !isOut(p));
     const benched = ['claude', 'codex', 'gemini', 'grok'].filter((p) => state.status?.[p]?.available && isOut(p));

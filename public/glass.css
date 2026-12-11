@@ -381,3 +381,46 @@ table.ledger i.bad, .list.routines small.bad { color: var(--red); }
 .md .fm, .viewer-path, .agenda .a-time, .changes, .a-err, .agenda, .pill b, #ws-log .msg .body { font-family: var(--body); letter-spacing: 0; }
 .msg.err .body { white-space: pre-wrap; }
 select.mini, #theme-select, #voice-select { letter-spacing: 0; font-family: var(--body); }
+
+/* ---------- fit everything on laptop screens ---------- */
+/* side columns scroll instead of cutting off what does not fit */
+.panel.left, .panel.right { overflow-y: auto; overflow-x: hidden; }
+/* the middle column may shrink, so the right column never runs off-screen */
+.hud { grid-template-columns: minmax(240px, 310px) minmax(0, 1fr) minmax(240px, 310px); }
+.center, .center > * { min-width: 0; }
+/* Study header: title on one line, controls wrap neatly */
+.console-panel .panel-head { flex-wrap: wrap; gap: 6px; }
+.console-panel .panel-head > span:first-child { white-space: nowrap; }
+.console-panel .head-actions { flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+#theme-select { max-width: 118px; } #voice-select { max-width: 150px; }
+.panel-head { gap: 8px; }
+.panel-head em { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.task-filter button, .book-tabs button, .sg-filters button { white-space: nowrap; }
+.book-tabs, .task-filter { flex-wrap: wrap; gap: 4px; }
+.agenda .a-time { flex: none; width: 66px; }
+.agenda .a-day { font-family: var(--display); font-size: 9px; font-weight: 600; letter-spacing: .02em; white-space: nowrap; }
+.capture-row { gap: 6px; } .capture-row button { white-space: nowrap; padding: 6px 12px; }
+/* shorter screens: smaller watch so the conversation gets the room */
+@media (max-height: 940px) {
+  .core { width: min(22vh, 200px); }
+  .stats { margin-top: 6px; }
+  .stats > div { padding: 3px 10px; }
+  .stats b { font-size: 16px; }
+  #core-label { margin-top: 2px; font-size: 13px; }
+  .center { gap: 12px; }
+}
+@media (max-height: 800px) {
+  .core { width: min(18vh, 150px); }
+  .stats { display: none; }
+}
+/* command bar: engines on their own row when space is short, so the input never vanishes */
+#cmd-form { flex-wrap: wrap; row-gap: 8px; }
+#cmd-form .provider-switch { flex: 1 1 100%; justify-content: center; height: 34px; }
+#cmd-form .provider-switch button { white-space: nowrap; flex: 1 1 auto; }
+#cmd { flex: 1 1 200px; min-height: 40px; }
+/* side panels scroll rather than squash their sections */
+.panel.left > *, .panel.right > * { flex-shrink: 0; }
+.panel.right .list.notes { flex: none; height: 190px; }
+.panel.left .list.tasks { max-height: 240px; }
+#tasks { max-height: 240px; }
+.book-tabs button { flex: 1 1 auto; padding: 3px 8px; }
