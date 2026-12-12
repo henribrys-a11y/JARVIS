@@ -579,7 +579,7 @@
       const res = await fetch('/api/chat', {
         method: 'POST', signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json', 'X-Jarvis': '1' },
-        body: JSON.stringify({ provider, message, workspace, images, folder, label: label || show || message, shown: show || message, convoId: state.convoId, sessionId: fresh ? null : state.sessions[sessKey] }),
+        body: JSON.stringify({ provider, message, workspace, images, folder, tier: routed?.tier, label: label || show || message, shown: show || message, convoId: state.convoId, sessionId: fresh ? null : state.sessions[sessKey] }),
       });
       if (!res.ok || !res.body) {
         const err = await res.json().catch(() => ({}));
@@ -608,6 +608,7 @@
     }
 
     function handle(ev, d) {
+      if (ev === 'model' && d.model) { const t = $('.who .tag', box); if (t && !/·/.test(t.textContent)) t.textContent += ` · ${d.model.charAt(0).toUpperCase() + d.model.slice(1)}`; if (t) t.title = `Claude ${d.model}: ${d.why || ''}`; }
       if (ev === 'session' && d.sessionId && !fresh) {
         state.sessions[sessKey] = d.sessionId; store.set('sessions', state.sessions);
       } else if (ev === 'text') {

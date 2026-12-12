@@ -803,7 +803,7 @@ function applyCorrections(docXml, corrections, tracked) {
 // error (usage limit, overload, sign-in) instead of a vague failure.
 function claudeJsonOnce(prompt, timeoutMs, model) {
   return new Promise((resolve, reject) => {
-    const args = ['-p', '--output-format', 'json', '--max-turns', '2', '--tools', '', ...(model ? ['--model', model] : []), '--', prompt];
+    const args = ['-p', '--output-format', 'json', '--max-turns', '2', '--tools', '', '--model', noFable(model, 'sonnet'), '--', prompt];
     const child = spawn(BIN.claude, args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     trackBusy(child); // a restart waits for document work too
     let out = '', err = '';
@@ -864,7 +864,7 @@ function parseJsonObject(txt) {
   }
   return null;
 }
-async function claudeJson(prompt, timeoutMs = 600000, model = CFG.claudeModel) {
+async function claudeJson(prompt, timeoutMs = 600000, model = claudeModelFor('opus')) {
   try { return await claudeJsonOnce(prompt, timeoutMs, model); } catch (e) {
     if (e.final) throw e;
     log(`Claude answer unusable (${e.message}); asking once more`);
@@ -1153,11 +1153,29 @@ function deliverTools() {
     ...CFG.claudeAllowedTools.filter((t) => t.startsWith('mcp__') && !/create_event|_draft/.test(t))])];
 }
 
-function buildClaude(message, sessionId, ws = 'vault') {
+// ---------------------------------------------------------------- which Claude: Sonnet or Opus (never Fable)
+// Everyday requests go to Sonnet (fast). Building, finished documents, careful writing, analysis,
+// decisions and long requests go to Opus (deepest). Fable is never used: the Claude CLI's own default
+// model can change, so every Claude call names its model explicitly, and any configured model that
+// mentions Fable is replaced.
+const DEEP_RE = /\b(essays?|thesis|report|analy[sz]e|analysis|strateg(y|ic)|research|in[- ]depth|deep dive|thorough(ly)?|explain (why|how)|prove|proof|math(s|ematics)?|equation|calculate|debug|architecture|review|feedback on|correct(ion)?|proofread|rewrite|cover letter|application|cv|resume|contract|legal|medical|diagnos|decide|decision|compare|pros and cons|trade-?offs?|think (hard|carefully)|step by step|plan (my|a|the|out)|business plan|presentation|exam|study plan)\b/i;
+const noFable = (m, fallback) => (m && !/fable/i.test(String(m)) ? m : fallback);
+function claudeTier(message, ws = 'vault', hint = '') {
+  if (hint === 'opus' || hint === 'sonnet') return { model: hint, why: 'router' };
+  if (ws === 'code' || ws === 'deliver') return { model: 'opus', why: ws === 'code' ? 'building software' : 'finished documents' };
+  const words = String(message || '').split(/\s+/).filter(Boolean).length;
+  if (words > 120) return { model: 'opus', why: 'a long request' };
+  if (DEEP_RE.test(message)) return { model: 'opus', why: 'needs careful thought' };
+  return { model: 'sonnet', why: 'an everyday request' };
+}
+// A configured claudeModel (other than Fable) still wins over the automatic choice.
+const claudeModelFor = (tier) => noFable(CFG.claudeModel, tier === 'opus' ? 'opus' : 'sonnet');
+
+function buildClaude(message, sessionId, ws = 'vault', model = null) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
     '--permission-mode', isBuild(ws) ? 'acceptEdits' : CFG.claudePermissionMode,
     '--append-system-prompt', persona(ws)];
-  if (CFG.claudeModel) args.push('--model', CFG.claudeModel);
+  args.push('--model', model || claudeModelFor(ws === 'vault' ? 'sonnet' : 'opus'));
   if (sessionId) args.push('--resume', sessionId);
   args.push('--add-dir', UPLOAD_DIR, '--add-dir', CONVO_DIR);
   args.push('--allowedTools', ...(ws === 'deliver' ? deliverTools() : ws === 'code' ? CFG.codeTools : CFG.claudeAllowedTools));
@@ -1440,7 +1458,9 @@ async function handleChat(req, res, body) {
   const withImages = recall + (images.length && provider !== 'codex'
     ? `${message}\n\n[${CFG.userName} attached ${images.length === 1 ? 'an image' : images.length + ' images'}: ${images.map((f) => `"${f}"`).join(', ')}. Open ${images.length === 1 ? 'it' : 'them'} with your file-reading tool and look carefully before answering.]`
     : message);
-  const { bin, args } = { claude: buildClaude, gemini: buildGemini, grok: buildGrok, codex: buildCodex }[provider](withImages, sessionId, ws);
+  const tier = provider === 'claude' ? claudeTier(message, ws, body.tier) : null;
+  const { bin, args } = { claude: buildClaude, gemini: buildGemini, grok: buildGrok, codex: buildCodex }[provider](withImages, sessionId, ws, tier && claudeModelFor(tier.model));
+  if (tier) { send('model', { model: claudeModelFor(tier.model), why: tier.why }); log(`CLAUDE ▸ ${claudeModelFor(tier.model)} (${tier.why})`); }
   if (images.length && provider === 'codex') args.splice(args.indexOf('--'), 0, ...images.flatMap((f) => ['-i', f]));
   const handler = { claude: () => claudeHandler(send, onTool), gemini: () => geminiHandler(send), grok: () => grokHandler(send), codex: () => codexHandler(send) }[provider]();
 
@@ -1634,7 +1654,7 @@ const convos = {
         'Reply with JSON only: {"title":"<3-7 word topic>","summary":"<one or two sentences: what was discussed, decided, made or left to do; keep names, numbers and file names>"}',
         '', t,
       ].join('\n');
-      const args = ['-p', '--output-format', 'json', '--max-turns', '1', '--tools', '', ...(CFG.routerModel ? ['--model', CFG.routerModel] : []), '--', prompt];
+      const args = ['-p', '--output-format', 'json', '--max-turns', '1', '--tools', '', '--model', noFable(CFG.routerModel, 'haiku'), '--', prompt];
       const out = await new Promise((resolve, reject) => {
         const child = trackBusy(spawn(BIN.claude, args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] }));
         let o = '';
@@ -1885,7 +1905,7 @@ const routines = {
       `Engines: ${avail.join(', ')}. claude = all-round, the only one with Google Calendar; grok = live news, X/Twitter, markets; gemini = long reading and research; codex = code.`,
       'Reply with JSON only: {"name":"<2-4 word title>","at":"HH:MM" (24h),"days":"daily"|"weekdays"|"weekends"|"mon,wed,...","prompt":"<the full instruction to run each time, addressed to the assistant, self-contained>","engine":"<engine>"}',
       'If no time is given use "08:00". If the request is not a recurring task, reply {"error":"<why>"}.',
-    ].join('\n'), 60000, CFG.routerModel);
+    ].join('\n'), 60000, noFable(CFG.routerModel, 'haiku'));
     if (r.error) throw httpError(400, r.error);
     if (!/^\d{1,2}:\d{2}$/.test(r.at || '') || !r.prompt) throw httpError(400, 'I could not make out when or what, sir.');
     const days = /^(daily|weekdays|weekends|((mon|tue|wed|thu|fri|sat|sun)[, ]*)+)$/i.test(r.days || '') ? String(r.days).toLowerCase() : 'daily';
@@ -1959,10 +1979,11 @@ async function routeRequest(message, last) {
     'workspace "code" = the user wants software built, run or changed (apps, scripts, websites, games, bots). Otherwise "vault" (notes, tasks, calendar, questions, research, music).',
     last && last.engine ? `Previous request went to ${last.engine} (${last.workspace}): "${String(last.message || '').slice(0, 160)}". If this is a follow-up, keep the same engine and workspace.` : '',
     `Request: """${message.slice(0, 1500)}"""`,
-    'Reply with JSON only: {"mode":"single"|"swarm"|"team"|"routine","engine":"<engine>","workspace":"vault"|"code"|"deliver","reason":"<max 8 words>"}',
+    'tier (only matters when engine is claude): "opus" for building software, finished documents, careful writing or editing, analysis, maths, planning, important decisions or anything long and multi-step; "sonnet" for everyday questions, notes, tasks, calendar, email, music and quick chat.',
+    'Reply with JSON only: {"mode":"single"|"swarm"|"team"|"routine","engine":"<engine>","workspace":"vault"|"code"|"deliver","tier":"sonnet"|"opus","reason":"<max 8 words>"}',
   ].filter(Boolean).join('\n');
   const args = ['-p', '--output-format', 'json', '--max-turns', '1', '--tools', '',
-    ...(CFG.routerModel ? ['--model', CFG.routerModel] : []), '--', prompt];
+    '--model', noFable(CFG.routerModel, 'haiku'), '--', prompt];
   try {
     const out = await new Promise((resolve, reject) => {
       const child = trackBusy(spawn(BIN.claude, args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] }));
@@ -1975,7 +1996,7 @@ async function routeRequest(message, last) {
     const r = JSON.parse(String(JSON.parse(out).result || '').match(/\{[\s\S]*\}/)[0]);
     const engine = avail.includes(r.engine) ? r.engine : (avail.includes('claude') ? 'claude' : avail[0]);
     const mode = r.mode === 'routine' ? 'routine' : (r.mode === 'swarm' || r.mode === 'team') && avail.length > 1 ? r.mode : 'single';
-    return { mode, engine, workspace: mode === 'team' ? 'code' : ['code', 'deliver'].includes(r.workspace) ? r.workspace : 'vault', reason: String(r.reason || '').slice(0, 80), by: 'router' };
+    return { mode, engine, workspace: mode === 'team' ? 'code' : ['code', 'deliver'].includes(r.workspace) ? r.workspace : 'vault', tier: ['opus', 'sonnet'].includes(r.tier) ? r.tier : undefined, reason: String(r.reason || '').slice(0, 80), by: 'router' };
   } catch (e) {
     log('Router fell back to keywords: ' + e.message);
     return { ...keywordRoute(message, avail), by: 'keywords' };
@@ -2021,7 +2042,7 @@ function readOnlyCodeArgs(provider, prompt) {
   const sys = `${persona('code')}\nYou are reviewing, not building: do NOT create, edit or delete any files.`;
   switch (provider) {
     case 'claude': return ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--permission-mode', 'default',
-      '--append-system-prompt', sys, ...(CFG.claudeModel ? ['--model', CFG.claudeModel] : []),
+      '--append-system-prompt', sys, '--model', claudeModelFor('opus'),
       '--allowedTools', 'Read', 'Glob', 'Grep', 'LS', 'Bash(ls:*)', 'Bash(cat:*)', 'Bash(node:*)', 'Bash(python3:*)', '--', prompt];
     case 'codex': return ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', ...(CFG.codexModel ? ['-m', CFG.codexModel] : []), '--', `${sys}\n\n${prompt}`];
     case 'gemini': return ['--output-format', 'stream-json', '--mode', 'accept-edits', '--disable-slash-commands', '--settings', agySettings('read'),
@@ -2277,14 +2298,14 @@ const SWARM_NOTE = 'You are one agent in a swarm of AI models answering the same
   + 'You may read notes and search the web, but do NOT create, edit or move any files. '
   + 'Give your own best answer in under 150 words. Be specific; if you are unsure, say so.';
 
-function swarmArgs(provider, prompt) {
+function swarmArgs(provider, prompt, tier = 'sonnet') {
   const sys = `${persona()}\n${SWARM_NOTE}`;
   const readTools = ['Read', 'Glob', 'Grep', 'LS', 'WebSearch', 'WebFetch',
     `${CFG.calendarToolPrefix}list_events`, `${CFG.calendarToolPrefix}search_events`, `${CFG.calendarToolPrefix}get_event`];
   switch (provider) {
     case 'claude': return ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--permission-mode', 'default', '--append-system-prompt', sys,
-      ...(CFG.claudeModel ? ['--model', CFG.claudeModel] : []), '--allowedTools', ...readTools, '--', prompt];
+      '--model', claudeModelFor(tier), '--allowedTools', ...readTools, '--', prompt];
     case 'codex': return ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only',
       ...(CFG.codexModel ? ['-m', CFG.codexModel] : []), '--', `${sys}\n\n---\nRequest from ${CFG.userName}:\n${prompt}`];
     case 'gemini': return ['--output-format', 'stream-json', '--mode', 'accept-edits', '--disable-slash-commands', '--settings', agySettings('read'),
@@ -2368,7 +2389,7 @@ async function swarmJob(run, message, agents) {
   // 1. Every agent answers in parallel.
   const results = await Promise.all(agents.map((agent) => {
     const emit = (ev, d) => { if (['text', 'tool', 'error'].includes(ev)) send('agent', { agent, ev, ...d }); };
-    const p = runAgent(agent, swarmArgs(agent, message), emit, timeout, CFG.vault, 'swarm');
+    const p = runAgent(agent, swarmArgs(agent, message, claudeTier(message).model), emit, timeout, CFG.vault, 'swarm');
     if (emit.child) children.push(emit.child);
     return p.then((r) => { send('agent-done', { agent, ok: !r.error || !!r.text, error: r.error }); return { agent, ...r }; });
   }));
@@ -2388,7 +2409,7 @@ async function swarmJob(run, message, agents) {
       'and add one short line naming any real disagreement and which model you sided with. Under 180 words. Do not edit files.',
     ].join('\n\n');
     const emit = (ev, d) => { if (['text', 'error'].includes(ev)) send('final', { ev, ...d }); };
-    const p = runAgent(judge, swarmArgs(judge, prompt), emit, timeout, CFG.vault, 'swarm');
+    const p = runAgent(judge, swarmArgs(judge, prompt, 'opus'), emit, timeout, CFG.vault, 'swarm');
     if (emit.child) children.push(emit.child);
     const r = await p;
     if (!r.text) send('final', { ev: 'text', text: answered[0].text });
@@ -2508,7 +2529,7 @@ const agenda = {
       'Use empty arrays when there is nothing.',
     ].join('\n');
     const args = ['-p', '--output-format', 'json', '--max-turns', String(5 + (gmail ? 3 : 0) + (omail ? 3 : 0) + (ocal ? 2 : 0)),
-      ...(CFG.agendaModel ? ['--model', CFG.agendaModel] : []),
+      '--model', noFable(CFG.agendaModel, 'haiku'),
       '--allowedTools', `${CFG.calendarToolPrefix}list_events`, ...(gmail ? ['mcp__claude_ai_Gmail__search_threads'] : []),
       ...(omail ? ['mcp__claude_ai_Microsoft_365__outlook_email_search'] : []), ...(ocal ? ['mcp__claude_ai_Microsoft_365__outlook_calendar_search'] : []), '--', prompt];
     this.running = new Promise((resolve) => {

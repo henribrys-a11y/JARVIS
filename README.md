@@ -24,6 +24,15 @@ Manage the service with `~/JARVIS/bin/jarvis`:
 
 Without the service: `cd ~/JARVIS && node server.js --open` (Ctrl+C to stop).
 
+## Which Claude model
+
+JARVIS picks the Claude model for each request and never uses Fable:
+- **Sonnet** for everyday requests: questions, notes, tasks, calendar, email, music and quick chat.
+- **Opus** for building software, finished documents, careful writing or editing, analysis, maths, plans, decisions and long requests. The Team's architect, lead and reviewers, the Council's judge and document corrections always use Opus.
+- **Haiku** only for small background jobs: routing, the agenda, health checks and chat summaries.
+
+In AUTO, the router decides, and the reply header shows the model (for example "chose Claude · Opus"). When Claude is picked by hand, JARVIS decides from the request itself. Setting `claudeModel` in `config.json` overrides the choice, except that Fable is always refused.
+
 ## How "no API key" works
 
 JARVIS doesn't call any AI API itself. It runs the official command-line tools that are already signed in on this Mac:
