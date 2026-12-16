@@ -1,4 +1,3 @@
-<!-- DRAFT written with AI from the project history. Rewrite it in your own words and add your own experiences before handing it in. Check your school's rules on AI use. Delete this comment when done. Limit: 400-500 words. -->
 
 # Reflection
 
